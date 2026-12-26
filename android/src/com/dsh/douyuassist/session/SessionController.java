@@ -4,6 +4,7 @@ import android.net.TrafficStats;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.os.SystemClock;
 
 import com.dsh.douyuassist.AppCore;
 import com.dsh.douyuassist.novel.Novel;
@@ -45,7 +46,8 @@ public class SessionController {
     private long startTraffic = -1;
     private String nextText = "";
     private boolean awaiting = false;
-    private String attemptText = "";
+    private long generation;
+    private int loadFailures;
     private String blockKind = "";
     private boolean waitingLoad = false;
     private int grayReloads = 0;
@@ -121,6 +123,7 @@ public class SessionController {
         if (t == null) return;
         stopInternal(false);
         task = t;
+        loadFailures = 0;
         novelIdx = 0;
         sentOk = 0;
         failed = 0;
@@ -164,7 +167,6 @@ public class SessionController {
         if (core.engine() != null) {
             reloaded = core.engine().isMediaEnabled();
             core.engine().setMediaEnabled(false);
-            core.engine().setKeepAliveJs(true);
         }
         grayReloads = 0;
         state = STATE_PREPARING;
@@ -194,12 +196,11 @@ public class SessionController {
 
     public void pause() {
         if (state == STATE_PREPARING || state == STATE_RUNNING || state == STATE_WAITING) {
-            cancelPending();
-            awaiting = false;
+            boolean unknown = awaiting;
+            invalidateAttempt();
             waitingLoad = false;
             state = STATE_PAUSED;
-            message = "已暂停";
-            if (core.engine() != null) core.engine().setKeepAliveJs(false);
+            message = unknown ? "本轮可能已发送，请核对后继续，继续会重试当前句" : "已暂停";
             core.logs().add("任务已暂停");
             notifyChanged();
         }
@@ -207,21 +208,20 @@ public class SessionController {
 
     public void resume() {
         if (task == null) return;
-        if (core.engine() != null) core.engine().setKeepAliveJs(true);
+        if (core.engine() == null || KIND_CAP.equals(blockKind)) return;
+        if (!core.isLoggedIn()) {
+            message = "请先登录，核对进度后继续";
+            notifyChanged();
+            return;
+        }
         if (state == STATE_PAUSED) {
             state = STATE_WAITING;
             message = "继续…";
             notifyChanged();
             schedule(stepRunnable(), 300);
         } else if (state == STATE_BLOCKED) {
-            if (!core.isLoggedIn()) {
-                block(KIND_LOGIN, "登录已失效，请先扫码登录");
-                return;
-            }
-            if (KIND_CAP.equals(blockKind)) {
-                sentThisHour = 0;
-                hourStart = System.currentTimeMillis();
-            }
+            grayReloads = 0;
+            loadFailures = 0;
             blockKind = "";
             consecutiveFail = 0;
             state = STATE_WAITING;
@@ -239,7 +239,7 @@ public class SessionController {
     }
 
     private void stopInternal(boolean clearStats) {
-        cancelPending();
+        invalidateAttempt();
         if (hourTimer != null) {
             h.removeCallbacks(hourTimer);
             hourTimer = null;
@@ -251,7 +251,6 @@ public class SessionController {
         message = "";
         blockKind = "";
         task = null;
-        if (core.engine() != null) core.engine().setKeepAliveJs(false);
         if (clearStats) {
             sentOk = 0;
             failed = 0;
@@ -262,24 +261,35 @@ public class SessionController {
 
     // ---------- engine events ----------
 
-    public void onConsole(String msg) {
-        if (msg == null) return;
-        if (msg.contains("[DSH] sent")) {
-            if (awaiting) {
-                awaiting = false;
-                succeed(attemptText);
-            }
-        } else if (msg.contains("[DSH] chatbox not found")) {
-            if (awaiting) {
-                awaiting = false;
-                fail("找不到聊天框（房间未开播/已关闭？）");
-            }
+    private void invalidateAttempt() {
+        generation++;
+        cancelPending();
+        if (core.engine() != null) core.engine().cancelPending();
+        awaiting = false;
+    }
+
+    public void onRendererLost() {
+        if (awaiting) unknownResult("渲染进程已停止");
+        else if (state == STATE_PREPARING || state == STATE_WAITING) {
+            block("renderer", "页面已关闭，请核对直播间后继续");
+        } else invalidateAttempt();
+    }
+
+    public void onLoadError(String msg) {
+        if (waitingLoad && state == STATE_PREPARING) {
+            waitingLoad = false;
+            fail("页面加载失败：" + clipV(msg, 90));
         }
+    }
+
+    private void unknownResult(String reason) {
+        block("unknown", reason + "，结果未知。请核对进度，继续会重试当前句");
     }
 
     public void onLoginChanged(boolean logged) {
         if (!logged) {
-            if (task != null && isActive() && state != STATE_PAUSED) {
+            if (awaiting) unknownResult("登录中断");
+            else if (task != null && (state == STATE_PREPARING || state == STATE_WAITING)) {
                 block(KIND_LOGIN, "登录已失效，请重新扫码登录");
             }
         } else if (state == STATE_BLOCKED && KIND_LOGIN.equals(blockKind)) {
@@ -295,7 +305,7 @@ public class SessionController {
     /** 页面加载完成事件：等直播间页真正加载好再发送，避免 __dshSend 还没注入。 */
     public void onPageFinished(String url) {
         if (state != STATE_PREPARING || !waitingLoad) return;
-        if (waitRoom != null && waitRoom.length() > 0 && (url == null || !url.contains("/" + waitRoom))) return;
+        if (!waitRoom.isEmpty() && !isOnRoom(waitRoom)) return;
         waitingLoad = false;
         cancelPending();
         schedule(stepRunnable(), 1200);
@@ -330,6 +340,9 @@ public class SessionController {
     private void step() {
         if (task == null) return;
         if (state == STATE_PAUSED || state == STATE_BLOCKED || state == STATE_IDLE || state == STATE_DONE) return;
+        if (core.engine() == null) { block("renderer", "请打开应用并检查直播间"); return; }
+        core.checkLogin();
+        if (state == STATE_BLOCKED) return;
         if (!core.isLoggedIn()) {
             block(KIND_LOGIN, "登录已失效，请重新扫码登录");
             return;
@@ -352,9 +365,7 @@ public class SessionController {
             text = core.novels().chunkAt(n, n.progressChunk);
             room = (n.room != null && n.room.length() > 0) ? n.room : task.room;
             if (text == null || text.length() == 0) {
-                n.progressChunk++;
-                core.novels().save();
-                schedule(stepRunnable(), 200);
+                block("storage", "当前句为空，请检查小说索引");
                 return;
             }
         } else if (Task.TYPE_JS.equals(task.type)) {
@@ -369,6 +380,7 @@ public class SessionController {
         nextText = isJs ? "（JS）" : text;
 
         if (room != null && room.length() > 0 && !isOnRoom(room)) {
+            if (++loadFailures > 3) { block("room", "多次打开指定直播间失败"); return; }
             state = STATE_PREPARING;
             message = "打开直播间 " + room;
             waitingLoad = true;
@@ -378,157 +390,102 @@ public class SessionController {
             schedule(stepRunnable(), 12000);
             return;
         }
-        deliver(text, isJs);
-    }
-
-    private void deliver(final String text, final boolean isJs) {
-        if (task == null) return;
-        if (state == STATE_PAUSED || state == STATE_IDLE || state == STATE_DONE || state == STATE_BLOCKED) return;
+        loadFailures = 0;
         waitingLoad = false;
-        state = STATE_RUNNING;
-        attemptText = text;
+        waitRoom = room == null ? "" : room;
         plannedIntervalMs = nextIntervalMs();
-        sendStartedAt = System.currentTimeMillis();
-        if (isJs) {
-            message = "执行 JS";
-            notifyChanged();
-            core.engine().evalJs(text, new SendEngine.EvalCallback() {
-                public void onResult(String r) {
-                    String v = unquote(r);
-                    core.logs().add("JS → " + clipV(v, 200));
-                    if (v.startsWith("ERR:")) fail("JS 出错: " + clipV(v, 120));
-                    else succeed(text);
-                }
-            });
-            return;
-        }
-        message = "发送中…";
-        notifyChanged();
-        awaiting = true;
-        sendTry(text, 0);
-        schedule(new Runnable() {
-            public void run() {
-                if (awaiting) {
-                    awaiting = false;
-                    fail("发送超时未确认");
-                }
-            }
-        }, Math.max(180000L, plannedIntervalMs + 120000L));
+        sendTry(text, isJs, 0);
     }
 
-    /** 通过 evaluateJavascript 的返回值确认：clicked / notready / notfound / ERR:xxx。页面未初始化或找不到聊天框就每 1.2s 再试，最多 30 次。 */
-    private void sendTry(final String text, final int attempt) {
-        if (!awaiting || task == null) return;
-        if (state == STATE_PAUSED || state == STATE_IDLE || state == STATE_DONE || state == STATE_BLOCKED) return;
-        sendStartedAt = System.currentTimeMillis();
-        long verifyMs = (task != null && task.confirmSend) ? Math.max(5000L, plannedIntervalMs) : 0L;
-        core.engine().sendDanmu(text, verifyMs, new SendEngine.SendCallback() {
-            public void onResult(String r) {
-                if (!awaiting) return;
-                String v = unquote(r);
-                if (v.startsWith("clicked")) {
-                    awaiting = false;
-                    succeed(text, true);
-                } else if (v.startsWith("reconnect")) {
-                    if (attempt < 30) {
-                        core.logs().add("检测到弹幕断线提示，已点击「重新连接弹幕」，稍后重试发送");
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 3000);
-                    } else {
-                        awaiting = false;
-                        fail("弹幕连接已断开，已多次点击重新连接仍未恢复");
-                    }
-                } else if (v.startsWith("reconnecting")) {
-                    if (attempt < 30) {
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 1500);
-                    } else {
-                        awaiting = false;
-                        fail("等待弹幕重新连接超时");
-                    }
-                } else if (v.startsWith("coolfix")) {
-                    core.logs().add("发送按钮冷却状态卡住（页面剩余冷却 0 秒），已复位冷却，稍后重试");
-                    if (attempt < 30) {
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 800);
-                    } else {
-                        awaiting = false;
-                        fail("发送冷却状态复位失败（多次重试后仍未恢复）");
-                    }
-                } else if (v.startsWith("gray")) {
-                    final String why = com.dsh.douyuassist.web.WebViewEngine.diagnoseGray(stateTail(v));
-                    boolean transientCause = why.contains("冷却");
-                    boolean connCause = why.contains("弹幕连接异常") || why.contains("弹幕连接已失效")
-                            || why.contains("处理中");
-                    String curUrl = core.engine().currentUrl();
-                    if (transientCause && attempt < 10) {
-                        core.logs().add("发送按钮灰色（" + why + "），稍后重试");
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 2500);
-                    } else if (connCause && attempt < 30 && grayReloads < 2 && curUrl != null && curUrl.indexOf("douyu.com") >= 0) {
-                        grayReloads++;
-                        awaiting = false;
-                        core.logs().add("弹幕连接异常（" + why + "），重新加载页面重连（第" + grayReloads + "次）");
-                        state = STATE_PREPARING;
-                        message = "重新加载直播间重连弹幕…";
-                        waitingLoad = true;
-                        waitRoom = "";
-                        notifyChanged();
-                        core.engine().loadUrl(curUrl);
-                        schedule(stepRunnable(), 12000);
-                    } else {
-                        awaiting = false;
-                        fail("无法发送：" + why);
-                    }
-                } else if (v.startsWith("unseen")) {
-                    core.logs().add("未确认：确认时间（" + Math.round(plannedIntervalMs / 1000.0) + " 秒）内弹幕列表没出现，按间隔发送下一句");
-                    awaiting = false;
-                    succeed(text, false);
-                } else if (v.startsWith("blocked")) {
-                    awaiting = false;
-                    fail("页面未受理发送（点击后输入框未清空） " + clipV(stateTail(v), 110));
-                } else if (v.startsWith("notready")) {
-                    if (attempt < 30) {
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 1200);
-                    } else {
-                        awaiting = false;
-                        fail("页面尚未就绪（聊天模块未加载完成或弹幕连接未建立，请稍后再试）");
-                    }
-                } else if (v.contains("notfound") || v.length() == 0) {
-                    if (attempt < 30) {
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 1200);
-                    } else {
-                        awaiting = false;
-                        fail("找不到聊天框（房间未开播/已关闭？）");
-                    }
-                } else if (v.startsWith("ERR:")) {
-                    awaiting = false;
-                    fail("发送脚本出错: " + clipV(v, 100));
-                } else {
-                    if (attempt < 30) {
-                        h.postDelayed(new Runnable() {
-                            public void run() { sendTry(text, attempt + 1); }
-                        }, 1200);
-                    } else {
-                        awaiting = false;
-                        fail("发送脚本无响应");
-                    }
+    private void sendTry(final String text, final boolean isJs, final int attempt) {
+        final long token = ++generation;
+        state = STATE_PREPARING;
+        message = "检查页面响应";
+        notifyChanged();
+        core.engine().probe(new SendEngine.EvalCallback() {
+            @Override public void onResult(String value) {
+                if (token != generation || state != STATE_PREPARING) return;
+                if (!waitRoom.isEmpty() && !isOnRoom(waitRoom)) {
+                    block("room", "直播间已变化，请检查后继续");
+                    return;
                 }
+                if (!"complete".equals(value) && !"interactive".equals(value)) {
+                    reloadBeforeClick("页面未就绪或 8 秒无响应");
+                    return;
+                }
+                state = STATE_RUNNING;
+                message = isJs ? "执行 JS" : "发送中…";
+                sendStartedAt = SystemClock.elapsedRealtime();
+                awaiting = true;
+                notifyChanged();
+                if (isJs) {
+                    core.engine().evalJs(text, new SendEngine.EvalCallback() {
+                        @Override public void onResult(String result) {
+                            if (token != generation || !awaiting) return;
+                            awaiting = false;
+                            if (result == null || unquote(result).startsWith("ERR:")) unknownResult("脚本无响应或出错");
+                            else succeed(text);
+                        }
+                    });
+                    return;
+                }
+                long verifyMs = task.confirmSend ? Math.max(5000L, plannedIntervalMs) : 0L;
+                core.engine().sendDanmu(text, verifyMs, new SendEngine.SendCallback() {
+                    @Override public void onResult(String result) {
+                        if (token != generation || !awaiting) return;
+                        awaiting = false;
+                        handleResult(text, attempt, unquote(result));
+                    }
+                });
             }
         });
-        h.postDelayed(new Runnable() {
-            public void run() {
-                if (awaiting) core.logs().add("提示：等待页面响应超过 30 秒（后台可能被系统挂起），切回 App 前台即可恢复");
+    }
+
+    private void reloadBeforeClick(String reason) {
+        String url = core.engine().currentUrl();
+        if (grayReloads >= 2 || url == null || !url.startsWith("https://www.douyu.com/")) {
+            block("renderer", reason + "，请回到前台检查直播间");
+            return;
+        }
+        grayReloads++;
+        state = STATE_PREPARING;
+        waitingLoad = true;
+        message = reason + "，点击前重载 " + grayReloads + "/2";
+        core.logs().add(message);
+        notifyChanged();
+        schedule(stepRunnable(), 25000);
+        core.engine().loadUrl(url);
+    }
+
+    private void handleResult(final String text, final int attempt, String v) {
+        if ("clicked".equals(v) || "unchecked".equals(v)) {
+            succeed(text, "clicked".equals(v));
+            return;
+        }
+        long delay = 1200;
+        if ("gray".equals(v) || v.startsWith("gray|")) {
+            String why = com.dsh.douyuassist.web.WebViewEngine.diagnoseGray(stateTail(v));
+            if (why.contains("禁言") || why.contains("未登录") || why.contains("验证手机号")
+                    || why.contains("账号状态") || why.contains("粉丝专场") || why.contains("信用分")) {
+                block("send", why); return;
             }
-        }, 30000);
+            if (why.contains("冷却") && attempt < 10) delay = 2500;
+            else if (why.contains("弹幕连接异常") || why.contains("弹幕连接已失效") || why.contains("处理中")) {
+                reloadBeforeClick(why); return;
+            } else { fail("无法发送：" + why); return; }
+        } else if ("reconnecting".equals(v)) delay = 1500;
+        else if ("reconnect".equals(v)) delay = 3000;
+        else if (!"notfound".equals(v) && !"notready".equals(v) && !"coolfix".equals(v)) {
+            unknownResult("unseen".equals(v) ? "列表未匹配" : "未取得有效的页面返回值");
+            return;
+        }
+        if (attempt >= 30) { reloadBeforeClick("聊天模块未就绪"); return; }
+        state = STATE_PREPARING;
+        message = "等待页面就绪（" + clipV(v, 32) + "）";
+        notifyChanged();
+        schedule(new Runnable() {
+            @Override public void run() { sendTry(text, false, attempt + 1); }
+        }, delay);
     }
 
     private void succeed(String text) {
@@ -609,7 +566,7 @@ public class SessionController {
             h.postDelayed(hourTimer, wait);
             return;
         }
-        long ms = plannedIntervalMs - (System.currentTimeMillis() - sendStartedAt);
+        long ms = plannedIntervalMs - (SystemClock.elapsedRealtime() - sendStartedAt);
         if (ms < 500) ms = 500;
         state = STATE_WAITING;
         message = "下一次 " + Math.round(ms / 1000.0) + " 秒后";
@@ -651,7 +608,7 @@ public class SessionController {
     }
 
     private void finish(String msg) {
-        cancelPending();
+        invalidateAttempt();
         if (hourTimer != null) {
             h.removeCallbacks(hourTimer);
             hourTimer = null;
@@ -667,7 +624,7 @@ public class SessionController {
     }
 
     private void block(String kind, String reason) {
-        cancelPending();
+        invalidateAttempt();
         if (hourTimer != null) {
             h.removeCallbacks(hourTimer);
             hourTimer = null;
@@ -687,13 +644,14 @@ public class SessionController {
     public void trySendNext(Novel n) {
         if (n == null) return;
         if (isActive()) {
-            core.logs().add("任务运行中，先暂停再试发");
+            core.logs().add("请先停止任务再试发");
             return;
         }
         if (!core.isLoggedIn()) {
             core.logs().add("试发：请先扫码登录");
             return;
         }
+        invalidateAttempt();
         final String text = core.novels().chunkAt(n, n.progressChunk);
         if (text == null || text.length() == 0) {
             core.logs().add("试发：没有下一句");
@@ -703,9 +661,9 @@ public class SessionController {
         if (room != null && room.length() > 0 && !isOnRoom(room)) {
             core.engine().loadUrl(roomUrl(room));
             core.logs().add("试发：先打开直播间 " + room);
-            h.postDelayed(new Runnable() {
-                public void run() {
-                    trialSend(text);
+            schedule(new Runnable() {
+                @Override public void run() {
+                    if (!isActive() && isOnRoom(room)) trialSend(text);
                 }
             }, 6500);
         } else {
@@ -731,7 +689,13 @@ public class SessionController {
     private boolean isOnRoom(String room) {
         if (core.engine() == null) return false;
         String u = core.engine().currentUrl();
-        return u != null && u.contains("douyu.com/" + room);
+        if (u == null) return false;
+        try {
+            java.net.URI uri = java.net.URI.create(u);
+            String host = uri.getHost();
+            return ("www.douyu.com".equals(host) || "douyu.com".equals(host))
+                    && (("/" + room).equals(uri.getPath()) || ("/" + room + "/").equals(uri.getPath()));
+        } catch (IllegalArgumentException ignored) { return false; }
     }
 
     private static String roomUrl(String room) {

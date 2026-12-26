@@ -8,6 +8,18 @@ const Chunker = require('./chunker');
 const now = () => Date.now();
 const uid = () => crypto.randomUUID();
 
+// Keep the previous complete file if the process or write fails mid-update.
+function writeAtomic(file, data) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = file + '.' + uid() + '.tmp';
+  try {
+    fs.writeFileSync(temp, data, { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temp, file);
+  } finally {
+    try { fs.unlinkSync(temp); } catch { /* renamed or never created */ }
+  }
+}
+
 class Logs {
   constructor(max) {
     this.max = max || 600;
@@ -49,18 +61,20 @@ class TaskStore {
       }
     } catch (e) { this.logs.add('读取任务失败: ' + e.message); }
   }
-  save() {
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.list, null, 1));
-    } catch (e) { this.logs.add('保存任务失败: ' + e.message); }
+  save(list = this.list) {
+    writeAtomic(this.file, JSON.stringify(list, null, 1));
+    this.list = list;
   }
   get(id) { return this.list.find((t) => t.id === id) || null; }
-  add(t) { this.list.push(t); this.save(); }
-  remove(id) { this.list = this.list.filter((t) => t.id !== id); this.save(); }
+  add(t) { this.save([...this.list, t]); }
+  update(id, changes) {
+    const task = { ...this.get(id), ...changes, id };
+    this.save(this.list.map(t => t.id === id ? task : t));
+    return task;
+  }
+  remove(id) { this.save(this.list.filter(t => t.id !== id)); }
   replaceAll(arr) {
-    this.list = (Array.isArray(arr) ? arr : []).map((o) => Object.assign({}, TASK_DEFAULT, o, { id: o.id || uid() }));
-    this.save();
+    this.save((Array.isArray(arr) ? arr : []).map(o => ({ ...TASK_DEFAULT, ...o, id: o.id || uid() })));
   }
 }
 
@@ -87,6 +101,7 @@ function decodeBytes(buf) {
 class NovelStore {
   constructor(dir, file, logs) {
     this.dir = dir; this.file = file; this.logs = logs; this.list = [];
+    this.cachedIndex = null;
     fs.mkdirSync(this.dir, { recursive: true });
     this.load();
   }
@@ -99,25 +114,31 @@ class NovelStore {
     } catch (e) { this.logs.add('读取小说列表失败: ' + e.message); }
   }
   save() {
-    try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.list, null, 1));
-    } catch (e) { this.logs.add('保存小说列表失败: ' + e.message); }
+    writeAtomic(this.file, JSON.stringify(this.list, null, 1));
   }
   get(id) { return this.list.find((n) => n.id === id) || null; }
   text(n) {
-    try { return fs.readFileSync(path.join(this.dir, n.file), 'utf8'); }
-    catch (e) { this.logs.add('读取小说文本失败: ' + e.message); return ''; }
+    return fs.readFileSync(path.join(this.dir, n.file), 'utf8');
   }
   idxPath(n) { return path.join(this.dir, n.id + '.idx'); }
   loadIdx(n) {
-    try {
-      const o = JSON.parse(fs.readFileSync(this.idxPath(n), 'utf8'));
-      return { chunks: o.chunks || [], starts: o.starts || [] };
-    } catch (e) { return { chunks: [], starts: [] }; }
+    // Cache at most one book. A replacement or deletion must be visible immediately.
+    const file = this.idxPath(n);
+    const stat = fs.statSync(file);
+    const key = [n.id, n.chunkCount, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+    if (this.cachedIndex?.key === key) return this.cachedIndex.value;
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Array.isArray(value?.chunks) || !Array.isArray(value.starts) ||
+        value.chunks.length !== n.chunkCount || value.starts.length !== n.chunkCount ||
+        value.chunks.some(c => typeof c !== 'string' || !c.length)) {
+      throw new Error('小说索引与进度不匹配，请检查备份');
+    }
+    this.cachedIndex = { key, value };
+    return value;
   }
   writeIdx(n, r) {
-    fs.writeFileSync(this.idxPath(n), JSON.stringify({ chunks: r.chunks, starts: r.starts }));
+    this.cachedIndex = null;
+    writeAtomic(this.idxPath(n), JSON.stringify({ chunks: r.chunks, starts: r.starts }));
     n.chunkCount = r.chunks.length;
     n.chapterChunks = r.chapterChunks || [];
     n.chapterTitles = r.chapterTitles || [];
@@ -137,19 +158,20 @@ class NovelStore {
       id: uid(), title: title || '未命名', charLength: text.length, punct: Chunker.PUNCT, chapterChunks: [], chapterTitles: []
     });
     n.file = n.id + '.txt';
-    fs.writeFileSync(path.join(this.dir, n.file), text);
+    writeAtomic(path.join(this.dir, n.file), text);
     this.writeIdx(n, Chunker.chunk(text, this.rule(n)));
     n.progressChunk = 0; n.room = ''; n.lastSentAt = 0;
     this.list.push(n);
-    this.save();
+    try { this.save(); } catch (e) { this.list.pop(); throw e; }
     return n;
   }
   advance(n) { if (n.progressChunk < n.chunkCount) n.progressChunk++; n.lastSentAt = now(); this.save(); }
   resetProgress(n) { n.progressChunk = 0; n.lastSentAt = 0; this.save(); }
-  jumpTo(n, i) { n.progressChunk = Math.max(0, Math.min(i, n.chunkCount)); this.save(); }
+  jumpTo(n, i) { n.progressChunk = Math.max(0, Math.min(Math.trunc(i), n.chunkCount)); this.save(); }
   rechunk(n) {
     const text = this.text(n);
     const old = this.loadIdx(n);
+    const finished = n.chunkCount > 0 && n.progressChunk >= n.chunkCount;
     let off = 0;
     if (old.starts.length > 0) {
       const pi = Math.max(0, Math.min(n.progressChunk, old.starts.length - 1));
@@ -161,17 +183,19 @@ class NovelStore {
     for (let i = 0; i < r.starts.length; i++) { if (r.starts[i] <= off) np = i; else break; }
     if (r.chunks.length > 0 && np >= r.chunks.length) np = r.chunks.length - 1;
     if (r.chunks.length === 0) np = 0;
-    n.progressChunk = np;
+    n.progressChunk = finished ? n.chunkCount : np;
     this.save();
     return r;
   }
   delete(n) {
+    const old = this.list;
     this.list = this.list.filter((x) => x.id !== n.id);
+    try { this.save(); } catch (e) { this.list = old; throw e; }
+    this.cachedIndex = null;
     try { fs.unlinkSync(path.join(this.dir, n.file)); } catch (e) { /* ignore */ }
     try { fs.unlinkSync(this.idxPath(n)); } catch (e) { /* ignore */ }
-    this.save();
   }
   percent(n) { return n.chunkCount <= 0 ? 0 : Math.max(0, Math.min(100, Math.floor(100 * n.progressChunk / n.chunkCount))); }
 }
 
-module.exports = { Logs, TaskStore, NovelStore, TASK_DEFAULT, NOVEL_DEFAULT, uid, decodeBytes };
+module.exports = { Logs, TaskStore, NovelStore, TASK_DEFAULT, NOVEL_DEFAULT, uid, decodeBytes, writeAtomic };

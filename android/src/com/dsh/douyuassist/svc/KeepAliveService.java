@@ -24,6 +24,8 @@ public class KeepAliveService extends Service {
     private static final String ACTION_STOP = "com.dsh.douyuassist.STOP";
 
     private PowerManager.WakeLock lock;
+    // Accessed on the app main thread. Updating a notification is not a new service start.
+    private static KeepAliveService running;
 
     public static void refresh(Context cx) {
         if (cx == null) return;
@@ -31,13 +33,18 @@ public class KeepAliveService extends Service {
             AppCore core = AppCore.get(cx);
             boolean want = core.keepAlive() && core.session().isActive();
             Intent i = new Intent(cx, KeepAliveService.class);
-            if (want) {
+            if (!want) {
+                if (running != null) running.release();
+                running = null;
+                cx.stopService(i);
+            } else if (running != null) {
+                running.update(core);
+            } else {
                 i.setAction(ACTION_REFRESH);
                 cx.startForegroundService(i);
-            } else {
-                cx.stopService(i);
             }
-        } catch (Throwable ignored) {
+        } catch (RuntimeException e) {
+            AppCore.get(cx).logs().add("前台服务不可用：" + e.getClass().getSimpleName());
         }
     }
 
@@ -76,21 +83,43 @@ public class KeepAliveService extends Service {
         }
         boolean want = core.keepAlive() && core.session().isActive();
         if (want) {
-            startForeground(NOTIF_ID, buildNotification(core));
-            if (lock == null) {
-                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                if (pm != null) {
-                    lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "douyu:task");
-                    lock.setReferenceCounted(false);
-                }
+            try {
+                startForeground(NOTIF_ID, buildNotification(core));
+                running = this;
+                updateLock(core.session());
+            } catch (RuntimeException e) {
+                core.logs().add("启动前台服务失败：" + e.getClass().getSimpleName());
+                stopSelf();
             }
-            if (lock != null && !lock.isHeld()) lock.acquire(6 * 60 * 60 * 1000L);
         } else {
             release();
             stopForeground(true);
             stopSelf();
         }
         return START_NOT_STICKY;
+    }
+
+    private void update(AppCore core) {
+        updateLock(core.session());
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(NOTIF_ID, buildNotification(core));
+    }
+
+    private void updateLock(SessionController session) {
+        int state = session.state();
+        if (state != SessionController.STATE_RUNNING && state != SessionController.STATE_PREPARING
+                && state != SessionController.STATE_WAITING) {
+            release();
+            return;
+        }
+        if (lock == null) {
+            PowerManager pm = getSystemService(PowerManager.class);
+            if (pm != null) {
+                lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "douyu:task");
+                lock.setReferenceCounted(false);
+            }
+        }
+        if (lock != null && !lock.isHeld()) lock.acquire(6 * 60 * 60 * 1000L);
     }
 
     private Notification buildNotification(AppCore core) {
@@ -105,7 +134,8 @@ public class KeepAliveService extends Service {
                 new Intent(this, MainActivity.class),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         b.setContentIntent(pi);
-        boolean paused = core.session().state() == SessionController.STATE_PAUSED;
+        boolean paused = core.session().state() == SessionController.STATE_PAUSED
+                || core.session().state() == SessionController.STATE_BLOCKED;
         Intent toggle = new Intent(this, KeepAliveService.class).setAction(ACTION_TOGGLE);
         b.addAction(new Notification.Action.Builder(android.R.drawable.ic_media_pause,
                 paused ? "继续" : "暂停",
@@ -125,6 +155,7 @@ public class KeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        if (running == this) running = null;
         release();
         super.onDestroy();
     }

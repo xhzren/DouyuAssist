@@ -2,7 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { chromium } = require('playwright-core');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { writeAtomic } = require('./store');
 const HELPERS = require('./helpers');
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -32,33 +33,65 @@ function withTimeout(p, ms, label) {
 class Engine {
   constructor(opts) {
     this.dataDir = opts.dataDir;
+    this.chromium = opts.chromium;
     this.logs = opts.logs;
     this.onEvent = opts.onEvent || function () {};
     this.browser = null;
     this.context = null;
     this.pages = new Map();
     this.mediaEnabled = false;
-    this.keepAlive = false;
     this.storagePath = path.join(this.dataDir, 'storage.json');
-    this._routed = false;
     this.isLoggedInCached = false;
   }
 
   async start() {
-    this.browser = await chromium.launch({
-      executablePath: process.env.CHROME_PATH || '/usr/bin/chromium-browser',
-      headless: true,
+    if (this.context && this.browser?.isConnected()) return;
+    const executablePath = process.env.CHROME_PATH ||
+      ['/usr/bin/chromium-browser', '/usr/bin/chromium'].find(file => fs.existsSync(file));
+    const chromium = this.chromium || require('playwright-core').chromium;
+    const browser = await chromium.launch({
+      executablePath, headless: true, timeout: 30000,
       args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
         '--autoplay-policy=no-user-gesture-required', '--window-size=1280,800']
     });
-    const opts = { viewport: { width: 1280, height: 800 }, userAgent: UA, locale: 'zh-CN' };
-    if (fs.existsSync(this.storagePath)) {
-      try { opts.storageState = this.storagePath; } catch (e) { /* ignore */ }
+    try {
+      const opts = { viewport: { width: 1280, height: 800 }, userAgent: UA, locale: 'zh-CN' };
+      if (fs.existsSync(this.storagePath)) {
+        try {
+          const data = JSON.parse(fs.readFileSync(this.storagePath, 'utf8'));
+          if (!Array.isArray(data?.cookies) || !Array.isArray(data.origins)) throw new Error();
+          opts.storageState = data;
+        } catch {
+          this.logs.add('登录状态文件无法解析，请重新扫码登录');
+        }
+      }
+      const context = await withTimeout(browser.newContext(opts), 15000, 'newContext');
+      this.browser = browser;
+      this.context = context;
+      browser.once('disconnected', () => this._disconnected(browser));
+      context.once('close', () => this._disconnected(browser));
+      await withTimeout(this._applyMediaRoute(), 15000, 'media route');
+      await this.ensurePage('main');
+      if (!browser.isConnected() || this.browser !== browser) throw new Error('浏览器断开');
+    } catch (e) {
+      if (this.browser === browser) this._reset();
+      await withTimeout(browser.close(), 5000, 'close').catch(() => {});
+      throw e;
     }
-    this.context = await this.browser.newContext(opts);
-    this.pages = new Map();
-    await this.ensurePage('main');
-    await this._applyMediaRoute();
+  }
+
+  _reset() {
+    this.browser = null;
+    this.context = null;
+    this.isLoggedInCached = false;
+    this.pages.clear();
+  }
+
+  _disconnected(browser) {
+    if (browser !== this.browser) return;
+    this._reset();
+    if (browser.isConnected()) browser.close().catch(() => {});
+    this.onEvent('disconnected');
   }
 
   pageLabel(key) {
@@ -71,9 +104,38 @@ class Engine {
   }
 
   async ensurePage(key) {
-    if (this.pages.has(key)) return this.pages.get(key).page;
+    const existing = this.pages.get(key);
+    if (existing && !existing.page?.isClosed()) return existing.ready;
+    if (!this.context) throw new Error('浏览器未就绪');
+    // Reserve the key before awaiting Playwright. Old page events must never
+    // invalidate a replacement page that happens to have the same room key.
+    const entry = {};
+    this.pages.set(key, entry);
+    entry.ready = withTimeout(this._openPage(key, entry), 15000, 'newPage').catch(e => {
+      if (this.pages.get(key) === entry) this.pages.delete(key);
+      throw e;
+    });
+    return entry.ready;
+  }
+
+  async _openPage(key, entry) {
     const page = await this.context.newPage();
+    const current = () => this.pages.get(key) === entry;
+    if (!current() || page.isClosed()) {
+      await page.close().catch(() => {});
+      throw new Error('页面已取消');
+    }
+    entry.page = page;
+    page.once('close', () => {
+      if (current()) this.pages.delete(key);
+    });
+    page.once('crash', () => {
+      if (!current()) return;
+      this.logFor(key, '页面崩溃，已移除');
+      this.closePage(key);
+    });
     page.on('console', (m) => {
+      if (!current()) return;
       try {
         const msg = m.text();
         if (msg.startsWith('[DSH]')) this.logFor(key, msg);
@@ -82,32 +144,29 @@ class Engine {
       } catch (e) { /* ignore */ }
     });
     page.on('load', () => {
+      if (!current()) return;
       const url = page.url();
       this.logFor(key, '页面已加载: ' + url);
       this._inject(key).catch(() => {});
       this.onEvent('pageFinished', { key, url });
     });
-    page.on('crash', () => this.logFor(key, '页面崩溃'));
-    this.pages.set(key, { page });
     return page;
   }
 
   pageOf(key) {
     const e = this.pages.get(key || 'main');
-    return e ? e.page : null;
+    return e?.page && !e.page.isClosed() ? e.page : null;
   }
 
   async closePage(key) {
     const e = this.pages.get(key);
     if (!e) return;
     this.pages.delete(key);
-    try { await e.page.close(); } catch (err) { /* ignore */ }
+    if (e.page) await withTimeout(e.page.close(), 5000, 'page close').catch(() => {});
   }
 
   async closeRoomPages() {
-    for (const key of Array.from(this.pages.keys())) {
-      if (key !== 'main') await this.closePage(key);
-    }
+    await Promise.all([...this.pages.keys()].filter(k => k !== 'main').map(k => this.closePage(k)));
   }
 
   async _inject(key) {
@@ -116,7 +175,6 @@ class Engine {
     try {
       await page.evaluate(HELPERS);
       if (key === 'main') {
-        if (this.keepAlive) await page.evaluate("(typeof window.__dshKeep==='function')?window.__dshKeep():'no'");
         await page.evaluate(this.mediaEnabled ? RELEASE_VIDEO_JS : STOP_VIDEO_JS);
       } else {
         await page.evaluate(STOP_VIDEO_JS);
@@ -125,18 +183,14 @@ class Engine {
   }
 
   async _applyMediaRoute() {
-    try {
-      if (this._routed) { await this.context.unroute('**/*'); this._routed = false; }
-      if (!this.mediaEnabled) {
-        await this.context.route('**/*', (route) => {
-          const u = route.request().url().toLowerCase();
-          const p = u.split('?')[0];
-          if (/\.(flv|m3u8|ts|mp4|webm)$/.test(p)) return route.abort();
-          return route.continue();
-        });
-        this._routed = true;
-      }
-    } catch (e) { /* ignore */ }
+    // One route per context, and only for media. Preview settings must not
+    // enable video in every worker tab or add a JS round-trip to every asset.
+    await this.context.route(/\.(flv|m3u8|ts|mp4|webm)(?:\?|$)/i, route => {
+      let preview = false;
+      try { preview = this.mediaEnabled && route.request().frame().page() === this.pageOf('main'); }
+      catch { /* request without a frame */ }
+      return (preview ? route.continue() : route.abort()).catch(() => {});
+    });
   }
 
   currentUrl(key) {
@@ -144,13 +198,16 @@ class Engine {
     return page ? page.url() : '';
   }
 
-  async loadUrl(url, key) {
+  async loadUrl(url, key, signal) {
     const k = key || 'main';
     try {
+      if (signal?.aborted) return false;
       const page = await this.ensurePage(k);
+      if (signal?.aborted || page !== this.pageOf(k)) return false;
       this.logFor(k, '打开页面: ' + url);
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-      return true;
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      if (response && !response.ok()) throw new Error('HTTP ' + response.status());
+      return !signal?.aborted && this.pageOf(k) === page;
     } catch (e) {
       this.logFor(k, '加载失败: ' + (e && e.message ? e.message : e));
       return false;
@@ -164,45 +221,30 @@ class Engine {
   }
 
   async checkLoggedIn() {
-    try {
-      const cookies = await this.context.cookies('https://www.douyu.com');
-      const m = {};
-      for (const c of cookies) m[c.name] = c.value;
-      return !!m.acf_auth || (!!m.acf_uid && !!m.acf_username);
-    } catch (e) { return false; }
+    const cookies = await withTimeout(this.context.cookies('https://www.douyu.com'), 8000, 'cookies');
+    const m = Object.fromEntries(cookies.map(c => [c.name, c.value]));
+    return !!m.acf_auth || (!!m.acf_uid && !!m.acf_username);
   }
 
   async saveState() {
-    try { await this.context.storageState({ path: this.storagePath }); } catch (e) { /* ignore */ }
+    const context = this.context;
+    const data = await withTimeout(context.storageState(), 10000, 'storageState');
+    if (context === this.context && this.isLoggedInCached) {
+      writeAtomic(this.storagePath, JSON.stringify(data));
+    }
   }
 
   async logout() {
-    try {
-      await this.context.clearCookies();
-      await this.closeRoomPages();
-      const page = this.pageOf('main');
-      if (page) {
-        try { await page.goto('https://www.douyu.com/', { waitUntil: 'domcontentloaded', timeout: 30000 }); } catch (e) { /* ignore */ }
-      }
-      await this.saveState();
-    } catch (e) { /* ignore */ }
+    this.isLoggedInCached = false;
+    fs.rmSync(this.storagePath, { force: true });
+    await this.close();
   }
 
   async setMediaEnabled(enabled) {
     if (this.mediaEnabled === enabled) return;
     this.mediaEnabled = enabled;
     this.logs.add(enabled ? '直播画面：开（会加载视频）' : '直播画面：关');
-    await this._applyMediaRoute();
     try { if (this.pageOf('main')) await this.pageOf('main').reload({ waitUntil: 'domcontentloaded', timeout: 60000 }); } catch (e) { /* ignore */ }
-  }
-
-  async setKeepAlive(on) {
-    if (this.keepAlive === on) return;
-    this.keepAlive = on;
-    this.logs.add(on ? '后台保活脚本：开' : '后台保活脚本：关');
-    try {
-      if (this.pageOf('main')) await this.pageOf('main').evaluate("(typeof window.__dshKeep==='function')?window.__dshKeep():'no'");
-    } catch (e) { /* ignore */ }
   }
 
   async getQr() {
@@ -213,7 +255,7 @@ class Engine {
         await this.waitLoad('main', 15000);
       }
       for (let i = 0; i < 24; i++) {
-        const data = await this.pageOf('main').evaluate(() => {
+        const data = await withTimeout(this.pageOf('main').evaluate(() => {
           const sels = ['.qrcode-img canvas', '.scancode-login canvas', '.js-qrcode-con canvas', 'canvas'];
           for (const s of sels) {
             const c = document.querySelector(s);
@@ -222,7 +264,7 @@ class Engine {
             }
           }
           return null;
-        }).catch(() => null);
+        }), 5000, 'qr');
         if (data) return data;
         await new Promise((r) => setTimeout(r, 600));
       }
@@ -232,95 +274,82 @@ class Engine {
 
   async refreshQr() {
     try {
-      await this.pageOf('main').evaluate(() => {
+      await withTimeout(this.pageOf('main').evaluate(() => {
         const b = document.querySelector('.js-qrcode-refresh') || document.querySelector('.fresh-btn');
         if (b) b.click();
-      });
+      }), 5000, 'qr refresh');
       await new Promise((r) => setTimeout(r, 1500));
     } catch (e) { /* ignore */ }
     return this.getQr();
   }
 
-  async sendDanmu(key, text, verifyMs, cb) {
-    const k = key || 'main';
-    let s = '';
+  async probe(key, signal) {
+    const page = this.pageOf(key);
+    if (!page || signal.aborted) return false;
     try {
-      const page = await this.ensurePage(k);
-      s = String(await withTimeout(page.evaluate(([t, helpers]) => {
-        try {
-          if (typeof window.__dshSend !== 'function') { eval(helpers); }
-          return String(window.__dshSend(t));
-        } catch (e) { return 'ERR:' + (e && e.message ? e.message : e); }
-      }, [text, HELPERS]), 15000, 'send-eval'));
+      const state = await withTimeout(page.evaluate(() => document.readyState), 8000, 'probe');
+      return page === this.pageOf(key) && (state === 'complete' || state === 'interactive');
     } catch (e) {
-      const m = e && e.message ? e.message : String(e);
-      if (/timeout/i.test(m)) s = 'timeout';
-      else if (/Execution context|Cannot find context|navigat|Target closed|detached/i.test(m)) s = 'notready';
-      else s = 'ERR:' + m;
-    }
-    this.logFor(k, '发送脚本 → ' + s);
-    if (s.startsWith('clicked')) {
-      let base = 0;
-      const bar = s.indexOf('|');
-      if (bar >= 0) { const n = parseInt(s.substring(bar + 1).trim(), 10); if (Number.isFinite(n)) base = n; }
-      if (verifyMs <= 0) {
-        this.logFor(k, '未开启发送确认，按发送间隔发送下一句');
-        if (cb) cb('clicked');
-        return;
+      if (page === this.pageOf(key) && !signal.aborted) {
+        this.logFor(key, '点击前页面无响应：' + clip(e.message, 100));
+        await this.closePage(key);
       }
-      const deadlineAt = Date.now() + verifyMs;
-      const first = Math.min(5000, verifyMs);
-      setTimeout(() => this._verifySend(k, cb, text, base, deadlineAt), first);
-    } else if (cb) {
-      cb(s);
+      return false;
     }
   }
 
-  async _verifySend(key, cb, text, baseMatch, deadlineAt) {
-    let raw = '';
+  // A click can succeed before the renderer or the connection dies. Treat a
+  // lost result as unknown, never as permission to click the same item again.
+  async sendDanmu(key, text, verifyMs, signal) {
+    const page = this.pageOf(key);
+    if (signal?.aborted) return 'cancelled';
+    if (!page) return 'missing';
+    let result;
     try {
-      const page = await this.ensurePage(key);
-      raw = String(await withTimeout(page.evaluate((t) => {
-        try {
-          const s = String(window.__dshState ? window.__dshState() : '');
-          const m = (typeof window.__dshMatch === 'function') ? window.__dshMatch(t) : -1;
-          return s + '@@' + m;
-        } catch (e) { return 'ERR:' + (e && e.message ? e.message : e); }
-      }, text), 10000, 'verify-eval'));
+      result = String(await withTimeout(page.evaluate(([t, helpers]) => {
+        if (typeof window.__dshSend !== 'function') eval(helpers);
+        return window.__dshSend(t);
+      }, [text, HELPERS]), 15000, 'send-eval'));
     } catch (e) {
-      raw = 'ERR:' + (e && e.message ? e.message : e);
+      this.logFor(key, '发送结果未知：' + clip(e.message, 120));
+      return 'unknown';
     }
-    let st = raw;
-    let matchedCount = -1;
-    const at = raw.indexOf('@@');
-    if (at >= 0) {
-      st = raw.substring(0, at);
-      const n = parseInt(raw.substring(at + 2).trim(), 10);
-      if (Number.isFinite(n)) matchedCount = n;
+    if (signal?.aborted) return 'cancelled';
+    this.logFor(key, '发送脚本 → ' + result.split('|')[0]);
+    if (!result.startsWith('clicked|')) return result;
+    if (verifyMs <= 0) return 'unchecked';
+    const base = Number(result.split('|')[1]);
+    if (!Number.isInteger(base) || base < 0) return 'unknown';
+    return this._verifySend(key, page, text, base, Date.now() + verifyMs, signal);
+  }
+
+  async _verifySend(key, page, text, base, deadline, signal) {
+    let delay = 5000;
+    while (!signal?.aborted) {
+      await sleep(Math.min(delay, Math.max(0, deadline - Date.now())), undefined, { signal });
+      if (signal?.aborted) return 'cancelled';
+      // Verification belongs to the exact page that received the click.
+      if (this.pageOf(key) !== page) return 'unknown';
+      let match;
+      try {
+        match = await withTimeout(page.evaluate(t => {
+          return typeof window.__dshMatch === 'function' ? window.__dshMatch(t) : -1;
+        }, text), 10000, 'verify-eval');
+      } catch {
+        return 'unknown';
+      }
+      if (this.pageOf(key) !== page || !Number.isInteger(match) || match < 0) return 'unknown';
+      if (match > base) return 'clicked';
+      if (Date.now() >= deadline) return 'unseen';
+      delay = 2000;
     }
-    const brief = this.describeState(st);
-    let cleared = false;
-    const err = !st || st.startsWith('ERR');
-    if (!err) {
-      try { const o = JSON.parse(st); cleared = String(o.txt == null ? '' : o.txt).length === 0; } catch (e) { /* ignore */ }
-    }
-    const matched = !err && matchedCount >= 0 && matchedCount > baseMatch;
-    if (!matched && Date.now() < deadlineAt && (!err || Date.now() + 2000 < deadlineAt)) {
-      const delay = Math.min(2000, Math.max(500, deadlineAt - Date.now()));
-      setTimeout(() => this._verifySend(key, cb, text, baseMatch, deadlineAt), delay);
-      return;
-    }
-    this.logFor(key, '发送后状态 → ' + brief + ' ｜列表命中 ' + matchedCount + '/' + baseMatch);
-    if (!cb) return;
-    if (matched) cb('clicked');
-    else if (err) cb('blocked|' + brief);
-    else if (cleared) cb('unseen|' + brief);
-    else cb('blocked|' + brief);
+    return 'cancelled';
   }
 
   async evalJs(key, code) {
     try {
-      const page = await this.ensurePage(key || 'main');
+      const page = this.pageOf(key);
+      if (!page) return 'ERR: 页面已关闭';
       const r = await withTimeout(page.evaluate((c) => {
         try { return JSON.stringify(eval(c)); } catch (e) { return 'ERR: ' + (e && e.message ? e.message : e); }
       }, code), 15000, 'evaljs');
@@ -330,43 +359,16 @@ class Engine {
     }
   }
 
-  async screenshot(key) {
-    try {
-      const page = this.pageOf(key || 'main');
-      if (!page) return null;
-      return await page.screenshot({ type: 'jpeg', quality: 60, timeout: 30000 });
-    } catch (e) {
-      this.logFor(key || 'main', '截图失败: ' + (e && e.message ? e.message : e));
-      return null;
+  async screenshot(key = 'main') {
+    const entry = this.pages.get(key);
+    if (!entry?.page) return null;
+    if (!entry.screenshot) {
+      entry.screenshot = entry.page.screenshot({ type: 'jpeg', quality: 60, timeout: 10000 })
+        .then(buffer => this.pages.get(key) === entry ? buffer : null)
+        .catch(e => { this.logFor(key, '截图失败: ' + e.message); return null; })
+        .finally(() => { entry.screenshot = null; });
     }
-  }
-
-  describeState(st) {
-    if (st == null) return '';
-    try {
-      const o = JSON.parse(st);
-      let sb = '';
-      const btn = o.btn == null ? '' : String(o.btn);
-      if (btn.length > 0) sb += (btn.indexOf('is-gray') >= 0 ? '按钮灰色 ' : '按钮可用 ');
-      if ('h' in o) sb += (o.h === 1 ? '页面已初始化 ' : '页面未初始化 ');
-      const vs = o.vs == null ? '' : String(o.vs);
-      if (vs.length > 0) sb += (vs === 'visible' ? '页面在前台 ' : '页面被隐藏 ');
-      if ((o.rc || 0) === 1) sb += '有断线重连提示 ';
-      if ((o.pd || 0) === 1) sb += '发送处理中 ';
-      if ((o.de || 0) > 0) sb += 'dataError=' + o.de + ' ';
-      if ((o.fe || 0) === 1) sb += 'socket失效 ';
-      const mute = o.mute == null ? '' : String(o.mute);
-      if (mute.length > 0) sb += '提示:' + mute + ' ';
-      const txt = o.txt == null ? '' : String(o.txt);
-      sb += (txt.length === 0 ? '输入框已清空 ' : ('输入框还有:' + clip(txt, 24) + ' '));
-      sb += '列表' + (o.n || 0) + '条 ';
-      sb += 'cookie标志' + (o.ck || 0) + ' ';
-      const last = Array.isArray(o.last) ? o.last : [];
-      for (let i = last.length - 1; i >= 0; i--) sb += '｜' + clip(last[i], 30);
-      return clip(sb.trim(), 260);
-    } catch (e) {
-      return clip(st, 200);
-    }
+    return entry.screenshot;
   }
 
   diagnoseGray(stateJson) {
@@ -404,7 +406,9 @@ class Engine {
   }
 
   async close() {
-    try { if (this.browser) await this.browser.close(); } catch (e) { /* ignore */ }
+    const browser = this.browser;
+    this._reset();
+    if (browser) await withTimeout(browser.close(), 5000, 'browser close').catch(() => {});
   }
 }
 

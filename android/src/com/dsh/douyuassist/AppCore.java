@@ -53,15 +53,23 @@ public class AppCore {
     public SessionController session() { return session; }
     public WebViewEngine engine() { return engine; }
 
-    public void attachWeb(WebView web) {
+    public void attachWeb(WebView web, Runnable rendererGone) {
         if (engine != null && engine.web() == web) return;
-        engine = new WebViewEngine(web, logs);
+        if (engine != null) detachWeb(engine.web());
+        engine = new WebViewEngine(web, logs, rendererGone);
         engine.setEventListener(new SendEngine.EventListener() {
             public void onPageFinished(String url) { session.onPageFinished(url); }
-            public void onConsole(String msg) { session.onConsole(msg); }
-            public void onLoadError(String msg) {}
+            public void onLoadError(String msg) { session.onLoadError(msg); }
         });
         loggedIn = engine.isLoggedIn();
+    }
+
+    public void detachWeb(WebView web) {
+        if (engine == null || engine.web() != web) return;
+        WebViewEngine old = engine;
+        engine = null;
+        old.destroy();
+        session.onRendererLost();
     }
 
     public boolean isLoggedIn() { return loggedIn; }

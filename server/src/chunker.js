@@ -74,12 +74,11 @@ function charLenCps(s, from, cps) {
 }
 
 function splitToMax(segs, s, start, max, punct) {
-  if (cpLen(s) <= max) { segs.push({ s, start }); return; }
   let off = 0;
   while (off < s.length) {
-    const rem = cpLenAt(s, off);
-    if (rem <= max) { segs.push({ s: s.substring(off), start: start + off }); break; }
+    // Only walk the next chunk. Counting the whole suffix each time is quadratic.
     let cut = off + charLenCps(s, off, max);
+    if (cut === s.length) { segs.push({ s: s.substring(off), start: start + off }); break; }
     let best = -1;
     for (let k = cut - 1; k > off + 2; k--) {
       if (punct.indexOf(s.charAt(k - 1)) >= 0) { best = k; break; }
@@ -161,7 +160,6 @@ function chunk(text, rule) {
 
   const chunks = [];
   const starts = [];
-  const q = segs.slice();
   let buf = '';
   let bufStart = -1;
   const emit = () => {
@@ -170,8 +168,7 @@ function chunk(text, rule) {
     chunks.push(s);
     starts.push(bufStart);
   };
-  while (q.length > 0) {
-    const sg = q.shift();
+  for (const sg of segs) {
     if (buf.length === 0) { bufStart = sg.start; buf += sg.s; continue; }
     const bl = cpLen(buf);
     if (bl < min) {
@@ -181,8 +178,8 @@ function chunk(text, rule) {
       if (prefixChars > 0) buf += sg.s.substring(0, prefixChars);
       emit();
       const rest = prefixChars < sg.s.length ? sg.s.substring(prefixChars) : '';
-      if (rest.length > 0) q.unshift({ s: rest, start: sg.start + prefixChars });
-      buf = ''; bufStart = -1;
+      buf = rest;
+      bufStart = sg.start + prefixChars;
       continue;
     }
     if (bl + cpLen(sg.s) <= max) { buf += sg.s; continue; }
