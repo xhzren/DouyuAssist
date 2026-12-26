@@ -118,3 +118,40 @@ test('monitor serializes checks, recovers after launch failure and browser disco
   assert.notEqual(engine.browser, old);
   assert.equal(launches, 3);
 });
+
+test('a fixed-size chat list can replace a matching row without increasing its total', () => {
+  const vm = require('node:vm');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const script = require('../src/helpers');
+  const source = fs.readFileSync(path.resolve(__dirname, '../../android/src/com/dsh/douyuassist/web/WebViewEngine.java'), 'utf8');
+  const java = source.split('public static final String HELPERS_JS =')[1].split('private static final String STOP_VIDEO_JS')[0];
+  const parts = java.split('\n').map(s => s.trim()).filter(s => s.startsWith('"'));
+  assert.equal(parts.map(s => JSON.parse(s.slice(0, s.lastIndexOf('"') + 1))).join(''), script);
+
+  const row = { nodeName: 'LI', innerText: 'test', textContent: 'test' };
+  let notify, active = 0;
+  const context = {
+    window: {}, setTimeout, clearTimeout,
+    document: { querySelector: () => ({}), querySelectorAll: () => [row] },
+    MutationObserver: class {
+      constructor(cb) { notify = cb; }
+      observe() { active++; }
+      disconnect() { active--; }
+    }
+  };
+  vm.runInNewContext(script, context);
+  const w = context.window;
+  for (let i = 0; i < 100; i++) {
+    w.__dshWatch('test', 1, 30000);
+    assert.equal(active, 1);
+  }
+  assert.equal(w.__dshCheck('test'), 1);
+  notify([{ addedNodes: [{ ...row, textContent: 'another line' }] }]);
+  assert.equal(w.__dshCheck('test'), 1);
+  notify([{ addedNodes: [{ ...row }] }]);
+  assert.equal(w.__dshCheck('test'), 2);
+  assert.equal(active, 0);
+  w.__dshWatch('test', 1, 0);
+  assert.equal(w.__dshCheck('test'), 1);
+});

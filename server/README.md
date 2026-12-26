@@ -22,12 +22,13 @@ PORT=8899 DATA_DIR=./data APP_PASSWORD=你的访问密码 npm start
 | `PORT` | `8899` | 监听端口（0.0.0.0） |
 | `DATA_DIR` | `./data` | 数据目录 |
 | `APP_PASSWORD` | 自动生成 | 网页访问密码 |
-| `CHROME_PATH` | `/usr/bin/chromium-browser` | Chromium 可执行文件 |
+| `CHROME_PATH` | 自动查找 | 也可以指定 Chromium 可执行文件 |
 
 ## 目录
 
 - `src/server.js` — HTTP API + 静态文件（默认端口 8899）
 - `src/engine.js` — Playwright 无头 Chromium（登录、预览、发送、确认）
+- `src/monitor.js` — 登录轮询、浏览器故障检测与退避恢复
 - `src/session.js` — 任务状态机（节奏、抖动、上限、重试、多直播间轮次）
 - `src/chunker.js` — 小说切句（从安卓版 Java 移植，结果一致）
 - `src/store.js` — tasks.json / novels.json / novels/<id>.txt / <id>.idx 存储
@@ -50,5 +51,5 @@ journalctl -u douyuassist -f
 
 - 非官方辅助工具，与斗鱼官方无关，仅供学习交流。
 - 登录 Cookie 只保存在服务器 `data/storage.json`，重启不用重新扫码；请勿泄露 `data/`。
-- 页面刚打开需要预热 25 秒再发第一句（弹幕连接未就绪时发送容易被吞）；页面无响应 15 秒会超时重载。
+- 页面刚打开需要预热 25 秒再发第一句（弹幕连接未就绪时发送容易被吞）；点击前检查页面响应，超时可重载。点击后未确认则保留进度，核对后手动继续。
 - 特别大的直播间（如超热门房间）页面很重，小内存服务器上可能卡死而被判失败，建议使用普通房间。

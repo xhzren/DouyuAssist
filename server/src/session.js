@@ -419,7 +419,7 @@ class Session {
       } else if (result === 'reconnecting') delay = 1500;
       else if (result === 'reconnect') delay = 3000;
       else if (result === 'missing') return '直播间页面已关闭';
-      else if (!['notfound', 'notready', 'coolfix'].includes(result)) return 'unknown';
+      else if (!['notfound', 'notready'].includes(result)) return 'unknown';
       if (attempt === 30) break;
       w.message = '等待页面就绪（' + result + '）';
       this.changed();

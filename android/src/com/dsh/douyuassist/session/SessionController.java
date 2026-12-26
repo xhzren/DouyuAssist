@@ -348,6 +348,10 @@ public class SessionController {
             return;
         }
 
+        if (System.currentTimeMillis() - hourStart >= 3600000L) {
+            hourStart = System.currentTimeMillis();
+            sentThisHour = 0;
+        }
         boolean isJs = false;
         String text;
         String room;
@@ -475,7 +479,7 @@ public class SessionController {
             } else { fail("无法发送：" + why); return; }
         } else if ("reconnecting".equals(v)) delay = 1500;
         else if ("reconnect".equals(v)) delay = 3000;
-        else if (!"notfound".equals(v) && !"notready".equals(v) && !"coolfix".equals(v)) {
+        else if (!"notfound".equals(v) && !"notready".equals(v)) {
             unknownResult("unseen".equals(v) ? "列表未匹配" : "未取得有效的页面返回值");
             return;
         }

@@ -32,7 +32,7 @@ public class WebViewEngine implements SendEngine {
 
     public static final String HELPERS_JS =
             "(function(){" +
-            "window.__dshSend=function(t){" +
+            "window.__dshSend=function(t,verifyMs){" +
             "var el=document.querySelector('.ChatSend-txt'),btn=document.querySelector('.ChatSend-button');" +
             "if(!el||!btn)return 'notfound';" +
             "var pk=null,ks=Object.keys(btn);" +
@@ -51,17 +51,13 @@ public class WebViewEngine implements SendEngine {
             "if(rc){var now=Date.now(),at=window.__dshRcAt||0;" +
             "if(now-at>8000){window.__dshRcAt=now;try{rc.click();}catch(e){}return 'reconnect';}" +
             "return 'reconnecting';}" +
-            "var ci0=window.__dshChat();var pv=0,dv=0;" +
-            "try{pv=(ci0&&ci0.chatSendServices&&ci0.chatSendServices.isPendingSend)?1:0;dv=(ci0&&ci0.props&&ci0.props.dataError)?1:0;}catch(e){}" +
-            "if(pv||dv){return 'gray|'+window.__dshState();}" +
-            "var fx=(typeof window.__dshFixCooldown==='function')?window.__dshFixCooldown():'none';" +
-            "if(fx==='fixed')return 'coolfix';" +
             "return 'gray|'+window.__dshState();" +
             "}" +
             "var c0=(typeof window.__dshMatch==='function')?window.__dshMatch(t):0;" +
             "el.focus();" +
             "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){el.value=t;el.dispatchEvent(new Event('input',{bubbles:true}));}" +
             "else{el.innerText=t;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:t}));}" +
+            "window.__dshWatch(t,c0,verifyMs);" +
             "btn.click();" +
             "return 'clicked|'+c0;" +
             "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}" +
@@ -85,17 +81,29 @@ public class WebViewEngine implements SendEngine {
             "for(var i=0;i<items.length;i++){if(String(items[i].innerText||'').indexOf(k)>=0)c++;}" +
             "return c;}catch(e){return -1;}" +
             "};" +
-            "window.__dshFixCooldown=function(){" +
-            "try{" +
-            "var ci=window.__dshChat();" +
-            "if(!ci||!ci.state||typeof ci.state.cdTime!=='number'||ci.state.cdTime<=0)return 'none';" +
-            "var sv=null;try{sv=ci.chatSendServices||null;}catch(e){}" +
-            "var rem=0;try{if(sv&&typeof sv.getRemainingCooldownSeconds==='function'){var rv=sv.getRemainingCooldownSeconds();rem=(typeof rv==='number')?rv:0;}}catch(e){rem=0;}" +
-            "if(rem>0)return 'wait';" +
-            "try{if(typeof ci.interval==='function'){ci.interval(0);}else{ci.setState({cdTime:0});}}catch(e){try{ci.setState({cdTime:0});}catch(e2){return 'ERR:'+(e2&&e2.message?e2.message:e2);}}" +
-            "try{if(sv&&typeof sv.clearSharedCooldown==='function'){sv.clearSharedCooldown();}}catch(e){}" +
-            "return 'fixed';" +
-            "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}" +
+            // A fixed-length chat list may replace a matching row without changing
+            // the total count. Observe newly appended rows only during this check.
+            "window.__dshWatch=function(t,base,ms){" +
+            "if(window.__dshStopWatch)window.__dshStopWatch();" +
+            "window.__dshSeen=null;" +
+            "var list=document.querySelector('.Barrage-list');" +
+            "if(!ms||!list||typeof MutationObserver==='undefined')return;" +
+            "var stop=function(){observer.disconnect();clearTimeout(timer);window.__dshStopWatch=null;};" +
+            "var observer=new MutationObserver(function(changes){" +
+            "for(var i=0;i<changes.length;i++){" +
+            "var nodes=changes[i].addedNodes;" +
+            "for(var j=0;j<nodes.length;j++){" +
+            "var row=nodes[j];" +
+            "if(row.nodeName==='LI'&&String(row.textContent||'').indexOf(t)>=0){" +
+            "window.__dshSeen={text:t,count:base+1};stop();return;}" +
+            "}}});" +
+            "var timer=setTimeout(stop,ms);" +
+            "window.__dshStopWatch=stop;" +
+            "observer.observe(list,{childList:true,subtree:true});" +
+            "};" +
+            "window.__dshCheck=function(t){" +
+            "var seen=window.__dshSeen;" +
+            "return seen&&seen.text===t?seen.count:window.__dshMatch(t);" +
             "};" +
             "window.__dshState=function(){" +
             "try{" +
@@ -328,7 +336,7 @@ public class WebViewEngine implements SendEngine {
     public void sendDanmu(final String text, final long verifyMs, final SendCallback cb) {
         String js = "(function(){try{"
                 + "if(typeof window.__dshSend!=='function'){" + HELPERS_JS + "}"
-                + "return String(window.__dshSend(" + JSONObject.quote(text) + "));"
+                + "return String(window.__dshSend(" + JSONObject.quote(text) + "," + verifyMs + "));"
                 + "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}})()";
         evaluate(js, 15000L, new EvalCallback() {
             @Override public void onResult(String value) {
@@ -356,7 +364,7 @@ public class WebViewEngine implements SendEngine {
     }
 
     private void verifySend(final SendCallback cb, final String text, final int base, final long deadline) {
-        String js = "(typeof window.__dshMatch==='function')?window.__dshMatch("
+        String js = "(typeof window.__dshCheck==='function')?window.__dshCheck("
                 + JSONObject.quote(text) + "):-1";
         evaluate(js, 10000L, new EvalCallback() {
             @Override public void onResult(String value) {

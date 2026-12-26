@@ -306,10 +306,10 @@ class Engine {
     if (!page) return 'missing';
     let result;
     try {
-      result = String(await withTimeout(page.evaluate(([t, helpers]) => {
+      result = String(await withTimeout(page.evaluate(([t, helpers, ms]) => {
         if (typeof window.__dshSend !== 'function') eval(helpers);
-        return window.__dshSend(t);
-      }, [text, HELPERS]), 15000, 'send-eval'));
+        return window.__dshSend(t, ms);
+      }, [text, HELPERS, verifyMs]), 15000, 'send-eval'));
     } catch (e) {
       this.logFor(key, '发送结果未知：' + clip(e.message, 120));
       return 'unknown';
@@ -333,7 +333,7 @@ class Engine {
       let match;
       try {
         match = await withTimeout(page.evaluate(t => {
-          return typeof window.__dshMatch === 'function' ? window.__dshMatch(t) : -1;
+          return typeof window.__dshCheck === 'function' ? window.__dshCheck(t) : -1;
         }, text), 10000, 'verify-eval');
       } catch {
         return 'unknown';

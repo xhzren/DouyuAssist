@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: python3 test/session_test.py
       - name: Compile resources and Java against the Android SDK
         run: |
           sdk="$ANDROID_HOME/platforms/android-34/android.jar"
