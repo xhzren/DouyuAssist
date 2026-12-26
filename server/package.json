@@ -1,0 +1,16 @@
+{
+  "name": "douyuassist",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DouyuAssist 服务器网页版：无头 Chromium 控制斗鱼网页版直播间（扫码登录、预览、自动发送弹幕、多直播间、小说切句）",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}

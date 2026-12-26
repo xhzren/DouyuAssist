@@ -1,0 +1,16 @@
+[Unit]
+Description=DouyuAssist Web Console
+After=network.target
+
+[Service]
+WorkingDirectory=/root/douyuassist
+ExecStart=/usr/local/bin/node src/server.js
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+Environment=PORT=8899
+# Environment=APP_PASSWORD=换成你的密码
+# Environment=CHROME_PATH=/usr/bin/chromium-browser
+
+[Install]
+WantedBy=multi-user.target

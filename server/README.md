@@ -1,0 +1,54 @@
+# 斗鱼助手 · 服务器网页版
+
+在服务器上用无头 Chromium 跑斗鱼网页版：登录、预览、任务、小说全部在网页里控制，不再依赖手机 App。
+
+> 完整说明、使用方法和 API 见仓库根目录的 [README.md](../README.md)。
+
+## 快速开始
+
+```bash
+# 依赖：Node.js ≥ 18、Chromium（无头，需 --no-sandbox）、中文字体
+npm install
+PORT=8899 DATA_DIR=./data APP_PASSWORD=你的访问密码 npm start
+```
+
+- 访问 `http://<服务器IP>:8899`，输入访问密码（`APP_PASSWORD` 或首次启动自动生成、打印在日志里的那个）。
+- 首次使用点「扫码登录」，用斗鱼 App 扫码，成功后自动关闭。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `PORT` | `8899` | 监听端口（0.0.0.0） |
+| `DATA_DIR` | `./data` | 数据目录 |
+| `APP_PASSWORD` | 自动生成 | 网页访问密码 |
+| `CHROME_PATH` | `/usr/bin/chromium-browser` | Chromium 可执行文件 |
+
+## 目录
+
+- `src/server.js` — HTTP API + 静态文件（默认端口 8899）
+- `src/engine.js` — Playwright 无头 Chromium（登录、预览、发送、确认）
+- `src/session.js` — 任务状态机（节奏、抖动、上限、重试、多直播间轮次）
+- `src/chunker.js` — 小说切句（从安卓版 Java 移植，结果一致）
+- `src/store.js` — tasks.json / novels.json / novels/<id>.txt / <id>.idx 存储
+- `src/helpers.js` — 注入页面的 JS 助手
+- `public/index.html`、`public/app.js` — 网页控制台
+- `deploy/douyuassist.service` — systemd 单元示例
+
+## systemd 部署
+
+```bash
+cp deploy/douyuassist.service /etc/systemd/system/douyuassist.service
+# 按需改 WorkingDirectory / ExecStart / Environment
+systemctl daemon-reload && systemctl enable --now douyuassist
+journalctl -u douyuassist -f
+```
+
+常用命令：`systemctl status douyuassist`、`systemctl restart douyuassist`。
+
+## 注意
+
+- 非官方辅助工具，与斗鱼官方无关，仅供学习交流。
+- 登录 Cookie 只保存在服务器 `data/storage.json`，重启不用重新扫码；请勿泄露 `data/`。
+- 页面刚打开需要预热 25 秒再发第一句（弹幕连接未就绪时发送容易被吞）；页面无响应 15 秒会超时重载。
+- 特别大的直播间（如超热门房间）页面很重，小内存服务器上可能卡死而被判失败，建议使用普通房间。

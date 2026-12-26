@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>斗鱼助手 · 网页控制台</title>
+<style>
+:root { --bg:#0f1115; --card:#181c22; --line:#262c36; --fg:#e8eaed; --dim:#9aa3af; --accent:#ff6a1a; --ok:#2fbf71; --bad:#e5484d; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+body { margin:0; background:var(--bg); color:var(--fg); font: 15px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; padding-bottom: 64px; }
+header { display:flex; align-items:center; gap:8px; padding: 10px 14px; background:#12151a; border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+header h1 { font-size:16px; margin:0; flex:1; }
+.chip { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#232a33; color:var(--dim); }
+.chip.ok { background:#12311f; color:#5ee08b; }
+.chip.bad { background:#3a1a1c; color:#ff8b8f; }
+section { display:none; padding: 12px; }
+section.active { display:block; }
+.card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:12px; }
+h2 { font-size:15px; margin:0 0 8px; }
+h3 { font-size:14px; margin:12px 0 6px; color:var(--dim); }
+label { display:block; font-size:13px; color:var(--dim); margin:8px 0 4px; }
+input, select, textarea { width:100%; background:#0e1217; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:14px; }
+textarea { min-height:70px; resize:vertical; font-family:inherit; }
+button { background:#232a33; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 12px; font-size:14px; cursor:pointer; }
+button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+button.danger { color:#ff8b8f; }
+button:disabled { opacity:.5; }
+.row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.row > * { flex:1; }
+.row > button { flex:0 0 auto; }
+.btns { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+.small { font-size:12px; color:var(--dim); }
+.next { background:#10151b; border:1px dashed var(--line); border-radius:8px; padding:8px; font-size:13px; word-break:break-all; }
+nav.tabs { position:fixed; left:0; right:0; bottom:0; display:flex; background:#12151a; border-top:1px solid var(--line); z-index:10; }
+nav.tabs button { flex:1; border:none; border-radius:0; background:transparent; color:var(--dim); padding:12px 0 10px; font-size:13px; }
+nav.tabs button.on { color:var(--accent); font-weight:600; }
+.logbox { background:#0b0e12; border:1px solid var(--line); border-radius:8px; padding:8px; font:12px/1.45 ui-monospace, Menlo, monospace; max-height:300px; overflow:auto; white-space:pre-wrap; word-break:break-all; }
+.item { border:1px solid var(--line); border-radius:10px; padding:10px; margin-bottom:8px; }
+.item .t { font-weight:600; }
+.item .s { font-size:12px; color:var(--dim); margin-top:2px; word-break:break-all; }
+.item .acts { margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; }
+.modal { position:fixed; inset:0; background:rgba(0,0,0,.7); display:none; align-items:center; justify-content:center; z-index:50; padding:16px; }
+.modal.show { display:flex; }
+.modal .inner { background:var(--card); border-radius:14px; padding:16px; max-width:340px; width:100%; text-align:center; }
+.modal img { width:220px; height:220px; background:#fff; border-radius:8px; padding:8px; display:block; margin:10px auto; image-rendering: pixelated; }
+#view { width:100%; border-radius:10px; border:1px solid var(--line); background:#000; min-height:200px; }
+.loginbox { max-width:360px; margin:40px auto; }
+.hidden { display:none !important; }
+pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px; }
+</style>
+</head>
+<body>
+
+<div id="loginView">
+  <div class="card loginbox">
+    <h2>斗鱼助手 · 网页控制台</h2>
+    <p class="small">输入访问密码进入（密码显示在服务器启动日志中）</p>
+    <input id="pw" type="password" placeholder="访问密码" autocomplete="off">
+    <div class="btns"><button class="primary" id="pwBtn">登录</button></div>
+    <p class="small" id="pwErr"></p>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+<header>
+  <h1>斗鱼助手</h1>
+  <span class="chip" id="loginChip">…</span>
+  <span class="chip" id="stateChip">空闲</span>
+</header>
+
+<section id="tab-home" class="active">
+  <div class="card">
+    <h2>登录</h2>
+    <div class="btns">
+      <button class="primary" id="qrBtn">扫码登录</button>
+      <button id="logoutBtn" class="danger">退出登录</button>
+    </div>
+    <p class="small" id="loginHint"></p>
+  </div>
+  <div class="card">
+    <h2>直播间</h2>
+    <div class="row">
+      <input id="homeRoom" placeholder="直播间号，如 9999" inputmode="numeric">
+      <button class="primary" id="homeOpen">打开直播间</button>
+    </div>
+    <p class="small">打开后切到「预览」查看画面。</p>
+  </div>
+  <div class="card">
+    <h2>当前任务</h2>
+    <div id="homeSession"></div>
+  </div>
+  <div class="card">
+    <h2>日志（最近 5 条）</h2>
+    <div class="logbox" id="homeLogs"></div>
+  </div>
+</section>
+
+<section id="tab-preview">
+  <div class="card">
+    <div class="row">
+      <input id="pvRoom" placeholder="直播间号" inputmode="numeric">
+      <button class="primary" id="pvOpen">打开</button>
+      <button id="pvMedia">画面：关</button>
+    </div>
+    <p class="small" id="pvUrl"></p>
+  </div>
+  <div class="card">
+    <img id="view" alt="预览" src="">
+    <p class="small" id="pvHint">每 2.5 秒刷新一次截图；打开「画面」会加载视频直播。</p>
+  </div>
+</section>
+
+<section id="tab-tasks">
+  <div class="card">
+    <h2>当前任务</h2>
+    <div id="taskSession"></div>
+    <div class="btns">
+      <button id="sPause">暂停</button>
+      <button id="sResume">继续</button>
+      <button class="danger" id="sStop">停止</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>任务列表</h2>
+    <div id="taskList"></div>
+  </div>
+  <div class="card" id="taskFormCard">
+    <h2 id="taskFormTitle">新建任务</h2>
+    <label>任务名</label><input id="tName">
+    <label>类型</label>
+    <select id="tType">
+      <option value="text">固定文本</option>
+      <option value="js">自定义 JS</option>
+      <option value="novel">按小说发送</option>
+    </select>
+    <label>直播间号（多个用逗号或空格分隔；小说任务可为空，用小说绑定的房间）</label><input id="tRoom" placeholder="如 9999, 288016">
+    <div id="tNovelWrap" class="hidden">
+      <label>选择小说（可多选）</label>
+      <div id="tNovelChecks"></div>
+    </div>
+    <label>弹幕内容 / JS 代码</label><textarea id="tPayload"></textarea>
+    <div class="row">
+      <div><label>发送间隔（秒）</label><input id="tInterval" type="number" value="30"></div>
+      <div><label>抖动 %</label><input id="tJitter" type="number" value="20"></div>
+      <div><label>每小时上限</label><input id="tCap" type="number" value="120"></div>
+    </div>
+    <label>结束条件</label>
+    <select id="tEnd">
+      <option value="book">全书完成 / 发完停止</option>
+      <option value="count">发 N 句</option>
+      <option value="loop">一直轮（循环全书）</option>
+    </select>
+    <label>N（发 N 句时有效）</label><input id="tCount" type="number" value="100">
+    <label>起始位置（小说任务）</label>
+    <select id="tStart">
+      <option value="progress">当前进度</option>
+      <option value="start">从头开始</option>
+    </select>
+    <label><input type="checkbox" id="tConfirm" style="width:auto" checked> 确认发送（查弹幕列表是否出现；确认时间=发送间隔）</label>
+    <div class="btns">
+      <button class="primary" id="tSave">保存</button>
+      <button id="tReset">清空表单</button>
+    </div>
+  </div>
+</section>
+
+<section id="tab-novels">
+  <div class="card">
+    <h2>导入小说</h2>
+    <div class="row">
+      <input type="file" id="novelFile" accept=".txt,text/plain">
+      <button class="primary" id="novelImport">导入 TXT</button>
+    </div>
+    <p class="small">自动按规则切句并生成进度。</p>
+  </div>
+  <div class="card">
+    <h2>小说列表</h2>
+    <div id="novelList"></div>
+  </div>
+  <div class="card hidden" id="novelDetail">
+    <h2 id="ndTitle"></h2>
+    <p class="small" id="ndMeta"></p>
+    <div class="next" id="ndNext"></div>
+    <h3>切句规则</h3>
+    <div class="row">
+      <div><label>最少字数（1–50）</label><input id="ndMin" type="number"></div>
+      <div><label>最多字数（1–50）</label><input id="ndMax" type="number"></div>
+    </div>
+    <label>断句标点（可修改，留空=不按标点断句）</label><input id="ndPunct">
+    <label><input type="checkbox" id="ndKeep" style="width:auto"> 保留标点</label>
+    <label><input type="checkbox" id="ndSkip" style="width:auto"> 跳过章节标题行（第 X 章 …）</label>
+    <div class="btns"><button class="primary" id="ndSaveRule">保存切句规则</button></div>
+    <h3>发送设置</h3>
+    <label>绑定房间（多个用逗号分隔）</label><input id="ndRoom" placeholder="如 9999, 288016">
+    <div class="row">
+      <div><label>间隔（秒）</label><input id="ndInterval" type="number"></div>
+      <div><label>抖动 %</label><input id="ndJitter" type="number"></div>
+      <div><label>每小时上限</label><input id="ndCap" type="number"></div>
+    </div>
+    <label>结束条件</label>
+    <select id="ndEnd">
+      <option value="book">全书完成</option>
+      <option value="count">发 N 句</option>
+      <option value="loop">一直轮</option>
+    </select>
+    <div class="row">
+      <div><label>N</label><input id="ndEndCount" type="number"></div>
+      <div><label>起始位置</label><select id="ndStart"><option value="progress">当前进度</option><option value="start">从头开始</option></select></div>
+    </div>
+    <label><input type="checkbox" id="ndConfirm" style="width:auto"> 确认发送（查弹幕列表是否出现；确认时间=发送间隔）</label>
+    <div class="btns">
+      <button class="primary" id="ndSaveSet">保存发送设置</button>
+      <button id="ndStartBtn">开始发送</button>
+      <button id="ndTry">试发下一句</button>
+      <button id="ndReset">进度重置</button>
+      <button class="danger" id="ndDelete">删除</button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <input id="ndJump" type="number" placeholder="跳到第 N 句">
+      <button id="ndJumpBtn">跳转</button>
+    </div>
+    <h3>切句预览</h3>
+    <div class="logbox" id="ndPreview"></div>
+  </div>
+</section>
+
+<section id="tab-me">
+  <div class="card">
+    <h2>日志（全部）</h2>
+    <div class="btns"><button class="danger" id="logClear">清空</button></div>
+    <div class="logbox" id="allLogs" style="margin-top:8px;max-height:320px"></div>
+  </div>
+  <div class="card">
+    <h2>备份</h2>
+    <div class="btns"><button id="backupBtn">导出</button><button id="restoreBtn">导入</button></div>
+    <p class="small">备份包含任务与小说元数据（不含小说文本）。</p>
+  </div>
+  <div class="card">
+    <h2>关于</h2>
+    <p class="small">斗鱼助手（服务器网页版）· 非官方辅助工具，与斗鱼官方无关。登录、发送均在服务器无头浏览器内完成，Cookie 仅保存在服务器上。</p>
+  </div>
+</section>
+
+<nav class="tabs">
+  <button data-tab="home" class="on">首页</button>
+  <button data-tab="preview">预览</button>
+  <button data-tab="tasks">任务</button>
+  <button data-tab="novels">小说</button>
+  <button data-tab="me">我的</button>
+</nav>
+
+<div class="modal" id="qrModal">
+  <div class="inner">
+    <h2>扫码登录斗鱼</h2>
+    <img id="qrImg" alt="二维码">
+    <p class="small" id="qrHint">用斗鱼 App 扫码</p>
+    <div class="btns">
+      <button class="primary" id="qrRefresh">刷新二维码</button>
+      <button id="qrClose">关闭</button>
+    </div>
+  </div>
+</div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
