@@ -131,9 +131,14 @@ test('a failed room load never sends on the previous page', async t => {
 test('a failed progress write blocks further rounds', async t => {
   const { core, session, task, step } = fixture(t);
   core.novels.save = () => { throw Error('disk full'); };
-  await session.start(task); await step();
+  await session.start({ ...task, endCondition: 'count', count: 1 }); await step();
   assert.equal(session.blockKind, 'storage');
   assert.equal(session.pendingTimer, null);
   await session.resume();
   assert.equal(session.state, STATE_BLOCKED);
+  core.novels.save = () => {};
+  await session.resume();
+  assert.equal(session.state, STATE_DONE);
+  assert.equal(session.sentOk, 1);
+  assert.equal(session.pendingTimer, null);
 });

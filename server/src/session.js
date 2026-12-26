@@ -90,6 +90,7 @@ class Session {
     this.plannedIntervalMs = 30000;
     this.roundStartAt = 0;
     this.round = null;
+    this.pendingProgress = false;
     this.trial = null;
     this.roundDone = 0;
     this.roundTotal = 0;
@@ -232,6 +233,13 @@ class Session {
       if (this.blockKind === 'storage') {
         try { this.core.novels.save(); }
         catch (e) { this.block('storage', '无法保存进度：' + e.message); return; }
+        if (this.pendingProgress) {
+          this.pendingProgress = false;
+          this.blockKind = '';
+          this.state = STATE_WAITING;
+          this.afterSuccess();
+          return;
+        }
       }
       for (const w of this.workers) {
         if (w.disabled) { w.disabled = false; w.disabledMsg = ''; w.consecutiveFail = 0; w.state = 'idle'; w.message = ''; }
@@ -255,6 +263,7 @@ class Session {
     this.cancelRound();
     this.trial?.abort();
     this.trial = null;
+    this.pendingProgress = false;
     if (this.hourTimer) { clearTimeout(this.hourTimer); this.hourTimer = null; }
     // Detach synchronously before any close resolves. A subsequent start can
     // safely reuse room keys without an old stop clearing the new workers.
@@ -367,14 +376,24 @@ class Session {
   async openRoom(w, signal) {
     const engine = this.core.engine;
     w.state = 'preparing'; w.message = '打开直播间'; this.changed();
-    if (!await engine.loadUrl('https://www.douyu.com/' + w.room, w.key, signal)) return false;
-    if (signal.aborted) return false;
-    await engine.waitLoad(w.key, 25000);
-    if (signal.aborted || !isRoom(engine.currentUrl(w.key), w.room)) return false;
-    w.message = '页面预热 ' + Math.round(WARM_MS / 1000) + ' 秒（等弹幕连接就绪）';
-    this.changed();
-    await sleep(WARM_MS, undefined, { signal });
-    return !signal.aborted && isRoom(engine.currentUrl(w.key), w.room);
+    // Do not let a cancelled navigation look like a warmed-up room on resume.
+    const discard = () => { engine.closePage(w.key); };
+    signal.addEventListener('abort', discard, { once: true });
+    try {
+      if (!await engine.loadUrl('https://www.douyu.com/' + w.room, w.key, signal)) {
+        if (!signal.aborted) discard();
+        return false;
+      }
+      if (signal.aborted) return false;
+      await engine.waitLoad(w.key, 25000);
+      if (signal.aborted || !isRoom(engine.currentUrl(w.key), w.room)) return false;
+      w.message = '页面预热 ' + Math.round(WARM_MS / 1000) + ' 秒（等弹幕连接就绪）';
+      this.changed();
+      await sleep(WARM_MS, undefined, { signal });
+      return !signal.aborted && isRoom(engine.currentUrl(w.key), w.room);
+    } finally {
+      signal.removeEventListener('abort', discard);
+    }
   }
 
   async runWorker(w, text, isJs, signal) {
@@ -421,6 +440,12 @@ class Session {
       else if (result === 'missing') return '直播间页面已关闭';
       else if (!['notfound', 'notready'].includes(result)) return 'unknown';
       if (attempt === 30) break;
+      if (['notready', 'notfound'].includes(result) && (attempt + 1) % 10 === 0 && reloads < 2) {
+        reloads++;
+        w.log('聊天模块持续未就绪，点击前重载 ' + reloads + '/2');
+        if (!await this.openRoom(w, signal)) return '聊天模块重载失败';
+        continue;
+      }
       w.message = '等待页面就绪（' + result + '）';
       this.changed();
       await sleep(delay, undefined, { signal });
@@ -475,9 +500,15 @@ class Session {
       if (n) {
         n.progressChunk = Math.min(n.progressChunk + 1, n.chunkCount);
         n.lastSentAt = Date.now();
+        this.pendingProgress = true;
         this.core.novels.save();
+        this.pendingProgress = false;
       }
     }
+    this.afterSuccess();
+  }
+
+  afterSuccess() {
     this.core.logs.add('已发送(' + this.sentOk + '): ' + clipV(this.roundText, 40) + '（' + this.roundDone + '/' + this.roundTotal + ' 个直播间成功）');
     if (this.state === STATE_PAUSED || this.state === STATE_BLOCKED || this.state === STATE_IDLE || this.state === STATE_DONE) {
       this.changed(); return;
