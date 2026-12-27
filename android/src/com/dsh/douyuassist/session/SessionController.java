@@ -37,6 +37,7 @@ public class SessionController {
     private Task task;
     private int novelIdx = 0;
     private int sentOk;
+    private int unconfirmed;
     private int failed;
     private int consecutiveFail;
     private long startedAt;
@@ -96,7 +97,9 @@ public class SessionController {
     public String statsText() {
         long dur = startedAt > 0 ? System.currentTimeMillis() - startedAt : 0;
         StringBuilder sb = new StringBuilder();
-        sb.append("已发 ").append(sentOk).append(" · 失败 ").append(failed);
+        sb.append("已处理 ").append(sentOk);
+        if (unconfirmed > 0) sb.append("（其中未确认 ").append(unconfirmed).append("）");
+        sb.append(" · 失败 ").append(failed);
         sb.append(" · ").append(fmtDuration(dur));
         long tr = trafficBytes();
         if (tr >= 0) sb.append(" · 流量 ").append(fmtBytes(tr));
@@ -108,7 +111,8 @@ public class SessionController {
         StringBuilder sb = new StringBuilder();
         sb.append(task.name == null || task.name.length() == 0 ? "任务" : task.name);
         sb.append(" · ").append(stateLabel());
-        sb.append(" · 已发 ").append(sentOk);
+        sb.append(" · 已处理 ").append(sentOk);
+        if (unconfirmed > 0) sb.append(" · 未确认 ").append(unconfirmed);
         Novel n = currentNovel();
         if (n != null && n.chunkCount > 0) {
             sb.append(" (").append(n.progressChunk).append("/").append(n.chunkCount).append(")");
@@ -125,7 +129,7 @@ public class SessionController {
         task = t;
         loadFailures = 0;
         novelIdx = 0;
-        sentOk = 0;
+        sentOk = unconfirmed = 0;
         failed = 0;
         consecutiveFail = 0;
         sentThisHour = 0;
@@ -252,7 +256,7 @@ public class SessionController {
         blockKind = "";
         task = null;
         if (clearStats) {
-            sentOk = 0;
+            sentOk = unconfirmed = 0;
             failed = 0;
             nextText = "";
             startedAt = 0;
@@ -462,7 +466,8 @@ public class SessionController {
     }
 
     private void handleResult(final String text, final int attempt, String v) {
-        if ("clicked".equals(v) || "unchecked".equals(v)) {
+        if ("clicked".equals(v) || "unchecked".equals(v) || "cleared".equals(v)) {
+            if ("cleared".equals(v)) core.logs().add("输入框已清空，页面状态正常，未确认送达，不重发");
             succeed(text, "clicked".equals(v));
             return;
         }
@@ -509,10 +514,11 @@ public class SessionController {
                 core.novels().save();
             }
         }
+        if (!confirmed) unconfirmed++;
         sentOk++;
         sentThisHour++;
         lastSentAt = System.currentTimeMillis();
-        core.logs().add((confirmed ? "已发送(" : "已发送未确认(") + sentOk + "): " + clipV(text, 40));
+        core.logs().add((confirmed ? "已发送(" : "已处理未确认(") + sentOk + "): " + clipV(text, 40));
         if (state == STATE_PAUSED || state == STATE_BLOCKED || state == STATE_IDLE || state == STATE_DONE) {
             notifyChanged();
             return;
@@ -541,7 +547,7 @@ public class SessionController {
     private void afterSend() {
         if (task == null) return;
         if (Task.END_COUNT.equals(task.endCondition) && task.count > 0 && sentOk >= task.count) {
-            finish("已发送 " + sentOk + " 句，任务完成");
+            finish("已处理 " + sentOk + " 句，任务完成");
             return;
         }
         if (task.hourlyCap > 0 && sentThisHour >= task.hourlyCap) {
@@ -607,7 +613,7 @@ public class SessionController {
             novelIdx = 0;
             return ids.size() > 0;
         }
-        finish("全书已发送完毕");
+        finish("全书已处理完毕");
         return false;
     }
 

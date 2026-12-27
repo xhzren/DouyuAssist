@@ -51,6 +51,7 @@ class Worker {
     this.message = '';
     this.awaiting = false;
     this.consecutiveFail = 0;
+    this.unconfirmed = 0;
     this.sentOk = 0;
     this.failed = 0;
     this.lastSentAt = 0;
@@ -62,7 +63,7 @@ class Worker {
   snap() {
     return {
       room: this.room, state: this.state, message: this.message,
-      awaiting: this.awaiting, sentOk: this.sentOk, failed: this.failed,
+      awaiting: this.awaiting, sentOk: this.sentOk, unconfirmed: this.unconfirmed, failed: this.failed,
       consecutiveFail: this.consecutiveFail, disabled: this.disabled,
       disabledMsg: this.disabledMsg, lastSentAt: this.lastSentAt
     };
@@ -78,7 +79,8 @@ class Session {
     this.taskRooms = [];
     this.workers = [];
     this.novelIdx = 0;
-    this.sentOk = 0;        // 已发送的「轮」数（每轮把同一句发到所有直播间）
+    this.unconfirmed = 0;
+    this.sentOk = 0;        // 已处理轮数，沿用旧的 API 字段名
     this.failed = 0;        // 没有任何直播间成功的轮数
     this.consecutiveFail = 0;
     this.startedAt = 0;
@@ -92,6 +94,7 @@ class Session {
     this.round = null;
     this.pendingProgress = false;
     this.trial = null;
+    this.roundUnconfirmed = 0;
     this.roundDone = 0;
     this.roundTotal = 0;
     this.roundText = '';
@@ -113,7 +116,8 @@ class Session {
   isActive() { return this.state !== STATE_IDLE && this.state !== STATE_DONE; }
   statsText() {
     const dur = this.startedAt > 0 ? Date.now() - this.startedAt : 0;
-    return '已发 ' + this.sentOk + ' 轮 · 失败 ' + this.failed + ' 轮 · ' + fmtDuration(dur);
+    const note = this.unconfirmed ? '（其中 ' + this.unconfirmed + ' 轮未确认）' : '';
+    return '已处理 ' + this.sentOk + ' 轮' + note + ' · 失败 ' + this.failed + ' 轮 · ' + fmtDuration(dur);
   }
   snapshot() {
     const t = this.task;
@@ -123,7 +127,7 @@ class Session {
       taskId: t ? t.id : null, taskName: t ? t.name : '', taskType: t ? t.type : '',
       novelId: n ? n.id : null, novelTitle: n ? n.title : '',
       progressChunk: n ? n.progressChunk : 0, chunkCount: n ? n.chunkCount : 0,
-      sentOk: this.sentOk, failed: this.failed, nextText: this.nextText,
+      sentOk: this.sentOk, unconfirmed: this.unconfirmed, failed: this.failed, nextText: this.nextText,
       stats: this.statsText(), lastSentAt: this.lastSentAt,
       active: this.isActive(), blockKind: this.blockKind,
       workers: this.workers.map((w) => w.snap()),
@@ -271,6 +275,7 @@ class Session {
     this.taskRooms = [];
     this.workers = [];
     this.state = STATE_IDLE; this.message = ''; this.blockKind = '';
+    this.unconfirmed = 0;
     this.sentOk = 0; this.failed = 0; this.nextText = ''; this.startedAt = 0;
     this.lastSentAt = 0;
     return this.core.engine.closeRoomPages();
@@ -350,6 +355,7 @@ class Session {
     this.roundStartAt = Date.now();
     const round = { controller: new AbortController(), unknown: false };
     this.round = round;
+    this.roundUnconfirmed = 0;
     this.roundDone = 0;
     this.roundTotal = active.length;
     this.state = STATE_RUNNING;
@@ -422,7 +428,7 @@ class Session {
       const verifyMs = this.task.confirmSend ? Math.max(5000, this.plannedIntervalMs) : 0;
       const result = await engine.sendDanmu(w.key, text, verifyMs, signal);
       if (signal.aborted) return 'cancelled';
-      if (['clicked', 'unchecked', 'unknown', 'unseen'].includes(result)) return result;
+      if (['clicked', 'cleared', 'unchecked', 'unknown', 'unseen'].includes(result)) return result;
       // Retry only known pre-click conditions. An ambiguous click is never retried automatically.
       w.state = 'preparing';
       let delay = 1200;
@@ -456,12 +462,20 @@ class Session {
   completeWorker(round, w, result) {
     if (this.round !== round || !w.awaiting) return;
     w.awaiting = false;
-    if (['clicked', 'unchecked', 'executed'].includes(result)) {
+    if (['clicked', 'cleared', 'unchecked', 'executed'].includes(result)) {
       w.consecutiveFail = 0;
       w.sentOk++;
       w.lastSentAt = Date.now();
       w.state = 'done';
-      w.message = { clicked: '列表已匹配', unchecked: '已点击（未开启确认）', executed: '已执行' }[result];
+      w.message = {
+        clicked: '列表已匹配', cleared: '输入框已清空，列表未匹配，未确认送达',
+        unchecked: '已点击（未开启确认）', executed: '已执行'
+      }[result];
+      if (result === 'cleared' || result === 'unchecked') {
+        this.roundUnconfirmed++;
+        w.unconfirmed++;
+        if (result === 'cleared') w.log(w.message + '，不重发');
+      }
       this.roundDone++;
     } else if (result === 'unknown' || result === 'unseen') {
       round.unknown = true;
@@ -492,6 +506,9 @@ class Session {
   onRoundSuccess() {
     if (!this.task) return;
     this.consecutiveFail = 0;
+    // The shared cursor advances once. A list match in any room confirms
+    // the round, while individual rooms keep their own unconfirmed counts.
+    if (this.roundUnconfirmed === this.roundDone) this.unconfirmed++;
     this.sentOk++;
     this.sentThisHour++;
     this.lastSentAt = Date.now();
@@ -509,12 +526,14 @@ class Session {
   }
 
   afterSuccess() {
-    this.core.logs.add('已发送(' + this.sentOk + '): ' + clipV(this.roundText, 40) + '（' + this.roundDone + '/' + this.roundTotal + ' 个直播间成功）');
+    const note = this.roundUnconfirmed ? '，其中 ' + this.roundUnconfirmed + ' 个未确认送达' : '';
+    this.core.logs.add('已处理(' + this.sentOk + '): ' + clipV(this.roundText, 40) +
+      '（' + this.roundDone + '/' + this.roundTotal + ' 个直播间' + note + '）');
     if (this.state === STATE_PAUSED || this.state === STATE_BLOCKED || this.state === STATE_IDLE || this.state === STATE_DONE) {
       this.changed(); return;
     }
     if (this.task.endCondition === 'count' && this.task.count > 0 && this.sentOk >= this.task.count) {
-      this.finish('已发送 ' + this.sentOk + ' 句，任务完成'); return;
+      this.finish('已处理 ' + this.sentOk + ' 句，任务完成'); return;
     }
     if (this.task.hourlyCap > 0 && this.sentThisHour >= this.task.hourlyCap) {
       let wait = this.hourStart + 3600000 - Date.now();
@@ -584,7 +603,7 @@ class Session {
       this.novelIdx = 0;
       return ids.length > 0;
     }
-    this.finish('全书已发送完毕');
+    this.finish('全书已处理完毕');
     return false;
   }
 
@@ -634,7 +653,7 @@ class Session {
           continue;
         }
         const result = await this.core.engine.sendDanmu(w.key, text, 5000, signal);
-        if (!signal.aborted) w.log('试发结果: ' + clipV(result, 60));
+        if (!signal.aborted) w.log('试发结果: ' + (result === 'cleared' ? '输入框已清空，未确认送达' : clipV(result, 60)));
       }
     } catch (e) {
       if (!signal.aborted) throw e;

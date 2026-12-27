@@ -330,17 +330,26 @@ class Engine {
       if (signal?.aborted) return 'cancelled';
       // Verification belongs to the exact page that received the click.
       if (this.pageOf(key) !== page) return 'unknown';
-      let match;
+      let receipt;
       try {
-        match = await withTimeout(page.evaluate(t => {
-          return typeof window.__dshCheck === 'function' ? window.__dshCheck(t) : -1;
-        }, text), 10000, 'verify-eval');
+        receipt = await withTimeout(page.evaluate(([t, baseline]) => {
+          return typeof window.__dshReceipt === 'function' ? window.__dshReceipt(t, baseline) : 'unknown';
+        }, [text, base]), 10000, 'verify-eval');
       } catch {
         return 'unknown';
       }
-      if (this.pageOf(key) !== page || !Number.isInteger(match) || match < 0) return 'unknown';
-      if (match > base) return 'clicked';
-      if (Date.now() >= deadline) return 'unseen';
+      if (signal?.aborted) return 'cancelled';
+      if (this.pageOf(key) !== page || !receipt || receipt === 'unknown') return 'unknown';
+      if (receipt === 'matched') return 'clicked';
+      if (Date.now() >= deadline) {
+        if (receipt === 'cleared') return 'cleared';
+        const reason = {
+          changed: '页面或输入框已更换', retained: '输入框仍有内容', offline: '连接异常',
+          restricted: '页面提示发言受限', pending: '页面仍在处理中', unavailable: '聊天模块不可用'
+        }[receipt];
+        this.logFor(key, '列表未匹配，' + (reason || '页面状态无法核实'));
+        return 'unseen';
+      }
       delay = 2000;
     }
     return 'cancelled';

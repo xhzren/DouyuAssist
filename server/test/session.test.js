@@ -142,3 +142,48 @@ test('a failed progress write blocks further rounds', async t => {
   assert.equal(session.sentOk, 1);
   assert.equal(session.pendingTimer, null);
 });
+
+test('notready then one click with no echo advances once when the healthy input cleared', { timeout: 6000 }, async t => {
+  const attempts = [], clicks = [];
+  let next;
+  const done = new Promise(resolve => { next = resolve; });
+  const { session, book, task, step } = fixture(t, {
+    sendDanmu: async (key, text, ms) => {
+      attempts.push([text, ms]);
+      if (attempts.length === 1) return 'notready';
+      clicks.push(text);
+      next();
+      return clicks.length === 1 ? 'cleared' : 'clicked';
+    }
+  });
+  await session.start({ ...task, intervalSec: 12, endCondition: 'count', count: 2 });
+  await step();
+  await done;
+  await flush();
+  assert.deepEqual(attempts, [['test-0', 12000], ['test-0', 12000]]);
+  assert.equal(session.state, STATE_WAITING);
+  assert.equal(book.progressChunk, 1);
+  assert.equal(session.snapshot().unconfirmed, 1);
+  assert.equal(session.snapshot().workers[0].unconfirmed, 1);
+  assert.match(session.statsText(), /1 轮未确认/);
+  await step();
+  assert.deepEqual(clicks, ['test-0', 'test-1']);
+  assert.equal(session.state, STATE_DONE);
+  assert.equal(session.sentThisHour, 2);
+  assert.equal(book.progressChunk, 2);
+  assert.equal(session.snapshot().unconfirmed, 1);
+  await session.stop();
+  assert.equal(session.snapshot().unconfirmed, 0);
+});
+
+test('one matching room confirms the shared round even if another has only cleared', async t => {
+  const { session, book, task, step } = fixture(t, {
+    sendDanmu: async k => k === 'room:1' ? 'cleared' : 'clicked'
+  });
+  await session.start({ ...task, rooms: ['1', '2'], hourlyCap: 1 });
+  await step();
+  assert.equal(session.blockKind, 'cap');
+  assert.equal(book.progressChunk, 1);
+  assert.equal(session.snapshot().unconfirmed, 0);
+  assert.deepEqual(session.snapshot().workers.map(w => w.unconfirmed), [1, 0]);
+});

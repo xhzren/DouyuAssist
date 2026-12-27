@@ -111,10 +111,11 @@ class SessionTest {
                 old.onResult("clicked");
                 assert core.book.progressChunk == i;
             }
-            core.callback.onResult("clicked");
+            core.callback.onResult(i == 60 ? "cleared" : "clicked");
             assert core.book.progressChunk == i + 1;
         }
         assert session.sentOk() == 1000;
+        assert session.statsText().contains("其中未确认 1）");
         Handler.next();
         core.callback.onResult("unseen");
         assert core.book.progressChunk == 1000 && session.state() == SessionController.STATE_BLOCKED;

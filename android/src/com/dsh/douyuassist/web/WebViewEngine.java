@@ -57,6 +57,8 @@ public class WebViewEngine implements SendEngine {
             "el.focus();" +
             "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){el.value=t;el.dispatchEvent(new Event('input',{bubbles:true}));}" +
             "else{el.innerText=t;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:t}));}" +
+            "window.__dshReceipt=null;" +
+            "if(verifyMs)window.__dshTrackInput(el,t,c0);" +
             "window.__dshWatch(t,c0,verifyMs);" +
             "btn.click();" +
             "return 'clicked|'+c0;" +
@@ -75,35 +77,62 @@ public class WebViewEngine implements SendEngine {
             "return null;" +
             "}catch(e){return null;}" +
             "};" +
+            "function clean(s){return String(s||'').replace(/[\\u200b\\ufeff]/g,'').replace(/\\s+/g,' ').trim();}" +
+            "function value(el){return clean('value' in el?el.value:el.innerText);}" +
+            "function contains(row,key){return !!key&&clean(row.textContent||row.innerText).indexOf(key)>=0;}" +
             "window.__dshMatch=function(t){" +
-            "try{var k=String(t||'');if(!k)return 0;" +
-            "var items=document.querySelectorAll('.Barrage-list li'),c=0;" +
-            "for(var i=0;i<items.length;i++){if(String(items[i].innerText||'').indexOf(k)>=0)c++;}" +
-            "return c;}catch(e){return -1;}" +
+            "try{var key=clean(t),items=document.querySelectorAll('.Barrage-list li'),n=0;" +
+            "for(var i=0;i<items.length;i++){if(contains(items[i],key))n++;}" +
+            "return n;}catch(e){return -1;}" +
             "};" +
             // A fixed-length chat list may replace a matching row without changing
-            // the total count. Observe newly appended rows only during this check.
+            // the total count. Watch row additions and nested text changes during this check.
             "window.__dshWatch=function(t,base,ms){" +
             "if(window.__dshStopWatch)window.__dshStopWatch();" +
             "window.__dshSeen=null;" +
             "var list=document.querySelector('.Barrage-list');" +
             "if(!ms||!list||typeof MutationObserver==='undefined')return;" +
+            "var key=clean(t);" +
             "var stop=function(){observer.disconnect();clearTimeout(timer);window.__dshStopWatch=null;};" +
             "var observer=new MutationObserver(function(changes){" +
             "for(var i=0;i<changes.length;i++){" +
-            "var nodes=changes[i].addedNodes;" +
+            "var change=changes[i],nodes=change.type==='characterData'?[change.target]:change.addedNodes;" +
             "for(var j=0;j<nodes.length;j++){" +
-            "var row=nodes[j];" +
-            "if(row.nodeName==='LI'&&String(row.textContent||'').indexOf(t)>=0){" +
-            "window.__dshSeen={text:t,count:base+1};stop();return;}" +
+            "var node=nodes[j],item=node.nodeType===3?node.parentElement:node;" +
+            "if(!item)continue;" +
+            "var row=item.nodeName==='LI'?item:item.closest&&item.closest('li');" +
+            "if(!row||!contains(row,key))continue;" +
+            "if(item!==row&&!contains(node,key))continue;" +
+            "window.__dshSeen={text:t,count:base+1};stop();return;" +
             "}}});" +
             "var timer=setTimeout(stop,ms);" +
             "window.__dshStopWatch=stop;" +
-            "observer.observe(list,{childList:true,subtree:true});" +
+            "observer.observe(list,{childList:true,subtree:true,characterData:true});" +
             "};" +
             "window.__dshCheck=function(t){" +
             "var seen=window.__dshSeen;" +
             "return seen&&seen.text===t?seen.count:window.__dshMatch(t);" +
+            "};" +
+            // A cleared, previously filled input is weaker evidence than a list echo.
+            // Only accept it on this document, in the same room, with a healthy chat.
+            "window.__dshTrackInput=function(input,text,base){" +
+            "var path=location.pathname,filled=!!clean(text)&&value(input)===clean(text);" +
+            "window.__dshReceipt=function(t,b){" +
+            "if(t!==text||b!==base||location.pathname!==path)return 'changed';" +
+            "var count=window.__dshCheck(t);" +
+            "if(count<0)return 'unknown';" +
+            "if(count>base)return 'matched';" +
+            "if(!filled||document.querySelector('.ChatSend-txt')!==input)return 'changed';" +
+            "if(value(input))return 'retained';" +
+            "var chat=window.__dshChat(),sv=chat&&chat.chatSendServices;" +
+            "if(!sv||!chat.props||!chat.state||!document.querySelector('.ChatSend-button'))return 'unavailable';" +
+            "if(+chat.props.dataError>0||sv.isFatalSocketError||document.querySelector('a.js-danmu-reconnect'))return 'offline';" +
+            "var limit=+(chat.props.creditLimit||{}).limitType;" +
+            "if(+chat.props.status>0||chat.state.isRoomMute||sv.isMsgMute||limit===4||" +
+            "((limit===1||limit===3)&&!chat.props.followed))return 'restricted';" +
+            "if(sv.isPendingSend)return 'pending';" +
+            "return sv.isNormalStatus?'cleared':'unavailable';" +
+            "};" +
             "};" +
             "window.__dshState=function(){" +
             "try{" +
@@ -364,17 +393,19 @@ public class WebViewEngine implements SendEngine {
     }
 
     private void verifySend(final SendCallback cb, final String text, final int base, final long deadline) {
-        String js = "(typeof window.__dshCheck==='function')?window.__dshCheck("
-                + JSONObject.quote(text) + "):-1";
+        String js = "(typeof window.__dshReceipt==='function')?window.__dshReceipt("
+                + JSONObject.quote(text) + "," + base + "):'unknown'";
         evaluate(js, 10000L, new EvalCallback() {
             @Override public void onResult(String value) {
-                final int matches;
-                try { matches = Integer.parseInt(unquote(value)); }
-                catch (NumberFormatException e) { cb.onResult("unknown"); return; }
-                if (matches < 0) { cb.onResult("unknown"); return; }
-                if (matches > base) { cb.onResult("clicked"); return; }
+                String receipt = unquote(value);
+                if ("matched".equals(receipt)) { cb.onResult("clicked"); return; }
+                if (receipt.isEmpty() || "unknown".equals(receipt)) { cb.onResult("unknown"); return; }
                 long remaining = deadline - SystemClock.elapsedRealtime();
-                if (remaining <= 0) { cb.onResult("unseen"); return; }
+                if (remaining <= 0) {
+                    logs.add("列表未匹配，页面检查结果 " + clip(receipt, 24));
+                    cb.onResult("cleared".equals(receipt) ? "cleared" : "unseen");
+                    return;
+                }
                 main.postDelayed(new Runnable() {
                     @Override public void run() { verifySend(cb, text, base, deadline); }
                 }, Math.min(2000L, remaining));

@@ -94,7 +94,8 @@ function sessionHtml(s) {
   if (s.nextText) h += '<div class="next" style="margin-top:6px">下一句：' + esc(s.nextText) + '</div>';
   if (s.workers && s.workers.length) {
     h += '<div class="small" style="margin-top:4px">' + s.workers.map((w) =>
-      '房间 ' + esc(w.room) + '：' + esc(w.state) + ' 已发' + w.sentOk + ' 失败' + w.failed + (w.message ? ' · ' + esc(w.message) : '')
+      '房间 ' + esc(w.room) + '：' + esc(w.state) + ' 已处理' + w.sentOk +
+      (w.unconfirmed ? '（其中未确认 ' + w.unconfirmed + '）' : '') + ' 失败' + w.failed + (w.message ? ' · ' + esc(w.message) : '')
     ).join('<br>') + '</div>';
   }
   return h;

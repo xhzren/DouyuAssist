@@ -42,6 +42,35 @@ const { Engine } = require('../src/engine');
     });
     assert.equal(checked, 1000);
     console.log('Verified 1000 rolling list replacements in Chromium');
+    // Exercise the entire click and confirmation path on a local page.
+    await page.setContent('<textarea class="ChatSend-txt"></textarea><button class="ChatSend-button"></button>' +
+      '<ul class="Barrage-list"><li><span>old</span></li></ul>');
+    await page.evaluate(require('../src/helpers'));
+    assert.equal(await engine.sendDanmu('room:test', 'first', 12000), 'notready');
+    await page.evaluate(() => {
+      const button = document.querySelector('button');
+      button.__reactPropsTest = { onClick() {} };
+      window.__dshChat = () => ({ props: { status: 0 }, state: {}, chatSendServices: { isNormalStatus: true } });
+      window.clicks = [];
+      button.addEventListener('click', () => {
+        const input = document.querySelector('textarea');
+        const text = input.value;
+        window.clicks.push(text);
+        if (text !== 'retained') input.value = '';
+        if (text === 'second') {
+          const node = document.querySelector('li span').firstChild;
+          node.data = 'se\u200bcond';
+          queueMicrotask(() => node.parentElement.remove());
+        }
+      });
+    });
+    const started = Date.now();
+    assert.equal(await engine.sendDanmu('room:test', 'first', 12000), 'cleared');
+    assert.ok(Date.now() - started >= 12000, 'wait for a late echo before accepting a cleared input');
+    assert.equal(await engine.sendDanmu('room:test', 'second', 300), 'clicked');
+    assert.equal(await engine.sendDanmu('room:test', 'retained', 300), 'unseen');
+    assert.deepEqual(await page.evaluate(() => window.clicks), ['first', 'second', 'retained']);
+    console.log('Verified 12s missing echo, nested text replacement and retained input in Chromium');
     await engine.closeRoomPages();
     assert.equal(engine.context.pages().length, 1);
     await engine.browser.close();

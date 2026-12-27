@@ -52,7 +52,7 @@ test('old verification neither reopens a closed page nor reads a replacement', a
   assert.equal(await e._verifySend('room:1', page, 'text', 0, Date.now()), 'unknown');
   assert.equal(e.pages.size, 0);
   const next = await e.ensurePage('room:1');
-  next.evaluate = async () => 1;
+  next.evaluate = async () => 'matched';
   assert.equal(await e._verifySend('room:1', page, 'text', 0, Date.now()), 'unknown');
 });
 
@@ -66,13 +66,18 @@ test('long verification is cancelled immediately when a task stops', async () =>
   await assert.rejects(result, { name: 'AbortError' });
 });
 
-test('only matching counts advance confirmation and opt-out is labelled unchecked', async () => {
+test('verification distinguishes list matches, cleared input, unhealthy chat and opt-out', async () => {
   const e = fakeEngine();
   const page = await e.ensurePage('room:1');
   assert.equal(await e.sendDanmu('room:1', 'text', 0), 'unchecked');
-  page.evaluate = async () => 1;
+  page.evaluate = async () => 'matched';
   assert.equal(await e._verifySend('room:1', page, 'text', 0, Date.now()), 'clicked');
-  assert.equal(await e._verifySend('room:1', page, 'text', 1, Date.now()), 'unseen');
+  page.evaluate = async () => 'cleared';
+  assert.equal(await e._verifySend('room:1', page, 'text', 1, Date.now()), 'cleared');
+  for (const reason of ['retained', 'offline', 'restricted', 'changed', 'pending', 'unavailable']) {
+    page.evaluate = async () => reason;
+    assert.equal(await e._verifySend('room:1', page, 'text', 1, Date.now()), 'unseen');
+  }
   page.evaluate = async () => { throw Error('connection lost'); };
   assert.equal(await e.sendDanmu('room:1', 'text', 10000), 'unknown');
 });
@@ -154,4 +159,65 @@ test('a fixed-size chat list can replace a matching row without increasing its t
   assert.equal(active, 0);
   w.__dshWatch('test', 1, 0);
   assert.equal(w.__dshCheck('test'), 1);
+});
+
+test('only a filled then cleared input in the original healthy chat can resolve a missing echo', () => {
+  const vm = require('node:vm');
+  let clicks = 0, reconnect = false;
+  const input = { tagName: 'TEXTAREA', value: '', focus() {}, dispatchEvent() {} };
+  let current = input;
+  const button = { click() { clicks++; input.value = ''; } };
+  const chat = { props: { status: 0 }, state: {}, chatSendServices: { isNormalStatus: true } };
+  const context = {
+    window: {}, Event: class {}, location: { pathname: '/room' },
+    document: {
+      querySelector: s => ({
+        '.ChatSend-txt': current, '.ChatSend-button': button, 'a.js-danmu-reconnect': reconnect
+      })[s] || null,
+      querySelectorAll: () => []
+    }
+  };
+  vm.runInNewContext(require('../src/helpers'), context);
+  const w = context.window;
+  w.__dshChat = () => chat;
+  assert.equal(w.__dshSend('test', 12000), 'notready');
+  assert.equal(clicks, 0);
+  button.__reactPropsTest = { onClick() {} };
+  assert.equal(w.__dshSend('test', 12000), 'clicked|0');
+  assert.equal(clicks, 1);
+  const receipt = () => w.__dshReceipt('test', 0);
+  assert.equal(receipt(), 'cleared');
+  input.value = 'test';
+  assert.equal(receipt(), 'retained');
+  input.value = '';
+  current = { ...input };
+  assert.equal(receipt(), 'changed');
+  current = input;
+  reconnect = true;
+  assert.equal(receipt(), 'offline');
+  reconnect = false;
+  for (const [flag, result] of [
+    ['isPendingSend', 'pending'], ['isMsgMute', 'restricted'], ['isFatalSocketError', 'offline']
+  ]) {
+    chat.chatSendServices[flag] = true;
+    assert.equal(receipt(), result);
+    chat.chatSendServices[flag] = false;
+  }
+  chat.props.status = 3;
+  assert.equal(receipt(), 'restricted');
+  chat.props.status = 0;
+  chat.props.creditLimit = { limitType: 4 };
+  assert.equal(receipt(), 'restricted');
+  delete chat.props.creditLimit;
+  chat.chatSendServices.isNormalStatus = false;
+  assert.equal(receipt(), 'unavailable');
+  chat.chatSendServices.isNormalStatus = true;
+  assert.equal(w.__dshReceipt('other', 0), 'changed');
+  assert.equal(w.__dshReceipt('test', 1), 'changed');
+  context.location.pathname = '/another';
+  assert.equal(receipt(), 'changed');
+  context.location.pathname = '/room';
+  input.dispatchEvent = () => { input.value = ''; };
+  assert.equal(w.__dshSend('test', 12000), 'clicked|0');
+  assert.equal(receipt(), 'changed');
 });

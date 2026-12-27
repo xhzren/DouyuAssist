@@ -156,7 +156,7 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
       <option value="progress">当前进度</option>
       <option value="start">从头开始</option>
     </select>
-    <label><input type="checkbox" id="tConfirm" style="width:auto" checked> 确认发送（查弹幕列表是否出现；确认时间=发送间隔）</label>
+    <label><input type="checkbox" id="tConfirm" style="width:auto" checked> 检查发送结果（等待一个发送间隔。列表未匹配时，若原输入框已清空且聊天状态正常，记为未确认并继续，否则暂停核对）</label>
     <div class="btns">
       <button class="primary" id="tSave">保存</button>
       <button id="tReset">清空表单</button>
@@ -207,7 +207,7 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
       <div><label>N</label><input id="ndEndCount" type="number"></div>
       <div><label>起始位置</label><select id="ndStart"><option value="progress">当前进度</option><option value="start">从头开始</option></select></div>
     </div>
-    <label><input type="checkbox" id="ndConfirm" style="width:auto"> 确认发送（查弹幕列表是否出现；确认时间=发送间隔）</label>
+    <label><input type="checkbox" id="ndConfirm" style="width:auto"> 检查发送结果（等待一个发送间隔。列表未匹配时，若原输入框已清空且聊天状态正常，记为未确认并继续，否则暂停核对）</label>
     <div class="btns">
       <button class="primary" id="ndSaveSet">保存发送设置</button>
       <button id="ndStartBtn">开始发送</button>
