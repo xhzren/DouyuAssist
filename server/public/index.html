@@ -182,14 +182,15 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
     <p class="small" id="ndMeta"></p>
     <div class="next" id="ndNext"></div>
     <h3>切句规则</h3>
+    <p class="small">超长时，在字数上限内的最后一个断句标点处分段。为保留完整短句，分段可以短于最少字数。</p>
     <div class="row">
       <div><label>最少字数（1–50）</label><input id="ndMin" type="number"></div>
       <div><label>最多字数（1–50）</label><input id="ndMax" type="number"></div>
     </div>
     <label>断句标点（可修改，留空=不按标点断句）</label><input id="ndPunct">
-    <label><input type="checkbox" id="ndKeep" style="width:auto"> 保留标点</label>
+    <label><input type="checkbox" id="ndKeep" style="width:auto"> 保留标点（关闭后用空格代替标点，连续空格合并）</label>
     <label><input type="checkbox" id="ndSkip" style="width:auto"> 跳过章节标题行（第 X 章 …）</label>
-    <div class="btns"><button class="primary" id="ndSaveRule">保存切句规则</button></div>
+    <div class="btns"><button class="primary" id="ndSaveRule">保存并重新切句</button></div>
     <h3>发送设置</h3>
     <label>绑定房间（多个用逗号分隔）</label><input id="ndRoom" placeholder="如 9999, 288016">
     <div class="row">

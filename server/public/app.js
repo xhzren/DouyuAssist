@@ -319,10 +319,10 @@ $('ndSaveRule').onclick = async () => {
   try {
     const j = await api('/api/novels/' + S.novelId, { method: 'PUT', body: JSON.stringify({
       minLen: Number($('ndMin').value) || 5, maxLen: Number($('ndMax').value) || 20,
-      punct: $('ndPunct').value, keepPunct: $('ndKeep').checked, skipTitles: $('ndSkip').checked
+      rechunk: true, punct: $('ndPunct').value.trim(), keepPunct: $('ndKeep').checked, skipTitles: $('ndSkip').checked
     }) });
     await openNovel(S.novelId);
-    alert(j.rechunked ? '规则已保存并重新切句' : '规则未变化');
+    alert(j.rechunked ? '已按原文位置重新切句，请核对下一句' : '规则未变化');
   } catch (e) { alert(e.message); }
 };
 $('ndSaveSet').onclick = async () => {

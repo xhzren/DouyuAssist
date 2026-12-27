@@ -1,8 +1,8 @@
 'use strict';
 
 // Port of Chunker.java (novel text normalization + sentence chunking).
-const PUNCT = '。！？!?；;，,、…：:';
-const CLOSERS = '”’」』）)】》"\'';
+const PUNCT = '。！？!?；;，,、…：:.';
+const CLOSERS = '”’」』）)】》〉〕］｝]}"\'';
 const CHAPTER_RE = /^\s*(第[0-9零一二三四五六七八九十百千万两〇]{1,8}[章回节卷]|Chapter\s+\d+).{0,30}$/;
 
 function isChapterTitle(line) {
@@ -73,28 +73,40 @@ function charLenCps(s, from, cps) {
   return i - from;
 }
 
-function splitToMax(segs, s, start, max, punct) {
-  let off = 0;
-  while (off < s.length) {
-    // Only walk the next chunk. Counting the whole suffix each time is quadratic.
-    let cut = off + charLenCps(s, off, max);
-    if (cut === s.length) { segs.push({ s: s.substring(off), start: start + off }); break; }
-    let best = -1;
-    for (let k = cut - 1; k > off + 2; k--) {
-      if (punct.indexOf(s.charAt(k - 1)) >= 0) { best = k; break; }
-    }
-    if (best > off) cut = best;
-    const piece = s.substring(off, cut);
-    if (javaTrim(piece).length > 0) segs.push({ s: piece, start: start + off });
-    off = cut;
+// Inspect the original code points, even when punctuation will be hidden.
+// Boundaries and progress always refer to UTF-16 offsets in the source text.
+function nextCut(line, start, min, max, punct) {
+  let end = start, best = -1;
+  for (let count = 0; end < line.length && count < max; count++) {
+    const ch = String.fromCodePoint(line.codePointAt(end));
+    const boundary = punct.has(ch) || (end === best && CLOSERS.includes(ch));
+    end += ch.length;
+    if (boundary) best = end;
   }
+  if (end === line.length) return end;
+  if (best > start) return best;
+
+  // Only balance a short tail when there is no natural break to undo.
+  // Never count a whole unbounded suffix on every pass.
+  if (line.length - end < 2 * min) {
+    const tail = cpLenAt(line, end);
+    if (tail < min && max > min) {
+      return start + charLenCps(line, start, Math.max(min, max + tail - min));
+    }
+  }
+  return end;
 }
 
-function stripPunct(s, punct) {
-  let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charAt(i);
-    if (punct.indexOf(c) < 0 && CLOSERS.indexOf(c) < 0) out += c;
+function spacePunctuation(raw, punct) {
+  let out = '', pendingSpace = false;
+  for (const ch of raw) {
+    if (punct.has(ch) || /\p{P}/u.test(ch) || isSpaceCh(ch.codePointAt(0))) {
+      pendingSpace = true;
+    } else {
+      if (pendingSpace && out) out += ' ';
+      out += ch;
+      pendingSpace = false;
+    }
   }
   return out;
 }
@@ -112,11 +124,11 @@ function upperBound(a, v) {
 
 function chunk(text, rule) {
   const rl = Object.assign({ minLen: 5, maxLen: 20, keepPunct: true, skipTitles: true, punct: PUNCT }, rule || {});
-  const min = clampInt(rl.minLen, 1, 50);
-  const max = clampInt(rl.maxLen, min, 50);
-  const punct = rl.punct == null ? PUNCT : String(rl.punct);
-
-  const segs = [];
+  const max = clampInt(rl.maxLen, 1, 50);
+  const min = clampInt(rl.minLen, 1, max);
+  const punct = new Set(rl.punct == null ? PUNCT : String(rl.punct));
+  const chunks = [], starts = [];
+  let previousLength = 0;
   const chapterOffsets = [];
   const chapterTitles = [];
 
@@ -132,83 +144,38 @@ function chunk(text, rule) {
     if (trail > lead) {
       const line = text.substring(lead, trail);
       const chap = isChapterTitle(line);
-      if (chap) { chapterOffsets.push(lead); chapterTitles.push(line); }
+      if (chap) {
+        chapterOffsets.push(lead);
+        chapterTitles.push(line);
+        previousLength = 0;
+      }
       if (!chap || !rl.skipTitles) {
-        let i = 0;
-        const L = line.length;
-        while (i < L) {
-          let j = i;
-          while (j < L) {
-            const ch = line.charAt(j);
-            j++;
-            if (punct.indexOf(ch) >= 0) {
-              while (j < L && (punct.indexOf(line.charAt(j)) >= 0 || CLOSERS.indexOf(line.charAt(j)) >= 0)) j++;
-              break;
+        let start = 0;
+        while (start < line.length) {
+          const cut = nextCut(line, start, min, max, punct);
+          const raw = line.substring(start, cut);
+          const piece = rl.keepPunct ? javaTrim(raw) : spacePunctuation(raw, punct);
+          if (piece) {
+            const length = cpLen(raw);
+            // Join whole short lines only. Never take a prefix of the next
+            // sentence to pad a chunk, or cross a chapter boundary.
+            if (start === 0 && cut === line.length && previousLength > 0 &&
+                previousLength < min && previousLength + 1 + length <= max) {
+              chunks[chunks.length - 1] += ' ' + piece;
+              previousLength += 1 + length;
+            } else {
+              chunks.push(piece);
+              starts.push(lead + start);
+              previousLength = length;
             }
           }
-          let raw = line.substring(i, j);
-          const segStart = lead + i;
-          i = j;
-          if (!rl.keepPunct) raw = stripPunct(raw, punct);
-          if (javaTrim(raw).length === 0) continue;
-          splitToMax(segs, raw, segStart, max, punct);
+          start = cut;
+          while (start < line.length && isSpaceCh(line.charCodeAt(start))) start++;
         }
+        if (chap) previousLength = 0;
       }
     }
     pos = end + 1;
-  }
-
-  const chunks = [];
-  const starts = [];
-  let buf = '';
-  let bufStart = -1;
-  const emit = () => {
-    const s = javaTrim(buf);
-    if (s.length === 0) return;
-    chunks.push(s);
-    starts.push(bufStart);
-  };
-  for (const sg of segs) {
-    if (buf.length === 0) { bufStart = sg.start; buf += sg.s; continue; }
-    const bl = cpLen(buf);
-    if (bl < min) {
-      const room = max - bl;
-      if (cpLen(sg.s) <= room) { buf += sg.s; continue; }
-      const prefixChars = charLenCps(sg.s, 0, room);
-      if (prefixChars > 0) buf += sg.s.substring(0, prefixChars);
-      emit();
-      const rest = prefixChars < sg.s.length ? sg.s.substring(prefixChars) : '';
-      buf = rest;
-      bufStart = sg.start + prefixChars;
-      continue;
-    }
-    if (bl + cpLen(sg.s) <= max) { buf += sg.s; continue; }
-    emit();
-    buf = sg.s; bufStart = sg.start;
-  }
-  if (buf.length > 0) emit();
-
-  while (chunks.length > 1) {
-    const li = chunks.length - 1;
-    const last = chunks[li];
-    const ll = cpLen(last);
-    if (ll >= min) break;
-    const prev = chunks[li - 1];
-    const pl = cpLen(prev);
-    const need = min - ll;
-    if (pl + ll <= max) {
-      chunks[li - 1] = prev + last;
-      chunks.pop(); starts.pop();
-    } else {
-      const take = Math.min(need, pl - min);
-      if (take <= 0) break;
-      const cutChars = charLenCps(prev, 0, pl - take);
-      const head = prev.substring(0, cutChars);
-      const tail = prev.substring(cutChars);
-      chunks[li - 1] = head;
-      chunks[li] = tail + last;
-      starts[li] = starts[li - 1] + cutChars;
-    }
   }
 
   const r = { chunks, starts, chapterChunks: [], chapterTitles: [] };

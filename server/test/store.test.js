@@ -40,6 +40,25 @@ test('index cache invalidates on rechunk and never silently reads past a corrupt
   assert.throws(() => store.chunkAt(book, 0), /索引/);
 });
 
+test('a previous 40-character index maps a mid-phrase cursor to the new phrase start', t => {
+  const data = dir(t);
+  const store = new NovelStore(path.join(data, 'novels'), path.join(data, 'novels.json'));
+  const raw = '甲'.repeat(34) + '，用桃枝敲敲打打，试图驱赶蛇蝎。';
+  const book = store.importText('book', Buffer.from(raw));
+  Object.assign(book, { minLen: 40, maxLen: 40, keepPunct: true });
+  store.writeIdx(book, { chunks: [raw.slice(0, 40), raw.slice(40)], starts: [0, 40] });
+  store.jumpTo(book, 1);
+  assert.match(store.chunkAt(book, 1), /^打打/);
+  store.rechunk(book);
+  assert.equal(book.progressChunk, 1);
+  assert.equal(store.loadIdx(book).starts[book.progressChunk], 35);
+  assert.equal(store.chunkAt(book, book.progressChunk), '用桃枝敲敲打打，试图驱赶蛇蝎。');
+  book.keepPunct = false;
+  store.rechunk(book);
+  assert.equal(store.chunkAt(book, book.progressChunk), '用桃枝敲敲打打 试图驱赶蛇蝎');
+  assert.equal(store.text(book), raw);
+});
+
 test('large punctuation-free input keeps Unicode and offsets intact', () => {
   const input = '甲乙丙丁🌸'.repeat(30000);
   const { chunks, starts } = chunk(input, { minLen: 5, maxLen: 20 });
@@ -75,4 +94,19 @@ test('HTTP controls still work when the browser executable is unavailable', asyn
   assert.equal(edited.task.id, task.id);
   assert.deepEqual(edited.task.rooms, ['1']);
   assert.equal((await call('session/stop', 'POST')).status, 200);
+
+  // Allow a manual rebuild without toggling rules. Settings-only edits must not trigger it.
+  const raw = '甲'.repeat(34) + '，用桃枝敲敲打打，试图驱赶蛇蝎。';
+  const imported = await fetch(url + 'novels/import', { method: 'POST', headers: { cookie }, body: raw });
+  const bookPath = 'novels/' + (await imported.json()).novel.id;
+  const rule = { minLen: 40, maxLen: 40, keepPunct: false };
+  const put = async body => (await call(bookPath, 'PUT', body)).json();
+  assert.equal((await put(rule)).rechunked, true);
+  assert.equal((await put({ intervalSec: 15 })).rechunked, false);
+  assert.equal((await put(rule)).rechunked, false);
+  await call(bookPath + '/progress', 'POST', { chunk: 1 });
+  assert.equal((await put({ ...rule, rechunk: true })).rechunked, true);
+  const details = await (await call(bookPath)).json();
+  assert.equal(details.novel.progressChunk, 1);
+  assert.equal(details.preview.find(x => x.cur).text, '用桃枝敲敲打打 试图驱赶蛇蝎');
 });

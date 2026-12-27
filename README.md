@@ -111,6 +111,12 @@ journalctl -u douyuassist -f
 | `startMode` | `progress` 当前进度 / `start` 从头开始 |
 | `confirmSend` | 是否检查列表回显和页面状态，检查时长为本轮发送间隔，至少 5 秒 |
 
+### 小说切句
+
+- 每段以原文字符数为准，标点也占一字。超过上限时，优先在上限内最后一个「断句标点」后切开。紧随其后的右引号等能放下时保留在本段。最少字数是合并短行的参考值，不会为了凑字数拆开下一句。
+- 「断句标点」只决定哪里可以断句，留空则按长度和换行切。关闭「保留标点」后，先按原文切分，再将 Unicode 标点和自定义断句符替换为空格，合并连续空格，去掉首尾空格，跳过空段。原文不变。
+- 旧书需要在停止任务后打开小说详情，网页点「保存并重新切句」，安卓点「保存并重切」。规则不变也可重切。进度按原文位置映射到新段，已完成的书保持完成。分段变化可能让下一段包含少量已处理的文字，请先核对预览。
+
 ### 多直播间规则
 
 - 每轮把同一句同时发到所有可用直播间。至少有一个房间匹配列表或满足下方的继续条件，进度就前进一句。
@@ -135,6 +141,7 @@ journalctl -u douyuassist -f
 ```bash
 (cd server && npm test)
 python3 android/test/session_test.py
+python3 android/test/chunker_test.py
 # 安装 Playwright 依赖和 Chromium 后，可选执行本地页面集成测试
 (cd server && node test/browser-smoke.js)
 ```

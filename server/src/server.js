@@ -260,7 +260,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'PUT') {
         const b = await readJson(req);
         if (novelInUse(n)) return fail(res, 409, '请先停止使用这本小说的任务');
-        const ruleChanged = (b.minLen !== undefined && Number(b.minLen) !== n.minLen)
+        const shouldRechunk = b.rechunk === true || (b.minLen !== undefined && Number(b.minLen) !== n.minLen)
           || (b.maxLen !== undefined && Number(b.maxLen) !== n.maxLen)
           || (b.keepPunct !== undefined && !!b.keepPunct !== !!n.keepPunct)
           || (b.skipTitles !== undefined && !!b.skipTitles !== !!n.skipTitles)
@@ -270,13 +270,14 @@ const server = http.createServer(async (req, res) => {
         }
         if (b.room !== undefined) n.room = normalizeRooms(b.room).join(',');
         if (b.minLen !== undefined) n.minLen = Math.max(1, Math.min(50, Number(b.minLen)));
-        if (b.maxLen !== undefined) n.maxLen = Math.max(n.minLen, Math.min(50, Number(b.maxLen)));
+        if (b.maxLen !== undefined) n.maxLen = Math.max(1, Math.min(50, Number(b.maxLen)));
+        if (b.minLen !== undefined || b.maxLen !== undefined) n.minLen = Math.min(n.minLen, n.maxLen);
         if (b.keepPunct !== undefined) n.keepPunct = !!b.keepPunct;
         if (b.skipTitles !== undefined) n.skipTitles = !!b.skipTitles;
         if (b.punct !== undefined) n.punct = String(b.punct);
-        if (ruleChanged) novels.rechunk(n);
-        novels.save();
-        return send(res, 200, { ok: true, novel: novelBrief(n), rechunked: ruleChanged });
+        if (shouldRechunk) novels.rechunk(n);
+        else novels.save();
+        return send(res, 200, { ok: true, novel: novelBrief(n), rechunked: shouldRechunk });
       }
       if (req.method === 'DELETE') {
         if (novelInUse(n)) return fail(res, 409, '请先停止使用这本小说的任务');

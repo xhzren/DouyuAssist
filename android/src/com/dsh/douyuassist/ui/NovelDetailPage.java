@@ -196,6 +196,7 @@ public class NovelDetailPage {
         // ---- rule card ----
         LinearLayout ruc = Ui.card(ctx, t);
         ruc.addView(Ui.section(ctx, t, "切句规则"));
+        ruc.addView(Ui.text(ctx, "超长时在上限内的最后一个断句标点处分段，允许短于最少字数。", 12, t.sub, false));
         ruc.addView(Ui.space(ctx, 6));
         LinearLayout nr = Ui.row(ctx);
         LinearLayout c1 = Ui.col(ctx);
@@ -225,7 +226,7 @@ public class NovelDetailPage {
         ruc.addView(Ui.space(ctx, 6));
 
         final CheckBox keepCb = new CheckBox(ctx);
-        keepCb.setText("保留标点（标点跟在前一句尾部）");
+        keepCb.setText("保留标点（关闭后用空格代替标点，连续空格合并）");
         keepCb.setTextColor(t.text);
         keepCb.setTextSize(13);
         keepCb.setChecked(n.keepPunct);
@@ -244,14 +245,14 @@ public class NovelDetailPage {
                 Chunker.Rule r = n.rule();
                 r.minLen = clamp(parse(minE, 5), 1, 50);
                 r.maxLen = clamp(parse(maxE, 20), 1, 50);
-                if (r.maxLen < r.minLen) r.maxLen = r.minLen;
+                if (r.maxLen < r.minLen) r.minLen = r.maxLen;
                 r.keepPunct = keepCb.isChecked();
                 r.skipTitles = skipCb.isChecked();
                 String p = punctE.getText() == null ? "" : punctE.getText().toString().trim();
                 r.punct = p;
                 n.setRule(r);
                 core.novels().rechunk(n);
-                host.toast("已重切：" + n.chunkCount + " 句（" + n.minLen + "–" + n.maxLen + " 字）");
+                host.toast("已重切 " + n.chunkCount + " 句，请核对下一句");
                 refresh();
                 host.refreshPages();
             }
