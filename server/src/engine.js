@@ -306,11 +306,20 @@ class Engine {
     if (!page) return 'missing';
     let result;
     try {
-      result = String(await withTimeout(page.evaluate(([t, helpers, ms]) => {
-        if (typeof window.__dshSend !== 'function') eval(helpers);
-        return window.__dshSend(t, ms);
-      }, [text, HELPERS, verifyMs]), 15000, 'send-eval'));
+      for (let step = 0; step <= 2; step++) {
+        if (signal?.aborted) return 'cancelled';
+        if (page !== this.pageOf(key)) return 'missing';
+        result = String(await withTimeout(page.evaluate(([t, helpers, ms, phase]) => {
+          if (typeof window.__dshSend !== 'function') eval(helpers);
+          return window.__dshSend(t, ms, phase);
+        }, [text, HELPERS, verifyMs, step]), 15000, 'send-eval'));
+        // Only the panel opening and color selection can request a wait.
+        // Never schedule a second click after Send may have been pressed.
+        if (result !== 'color-wait' || step === 2) break;
+        await sleep(250, undefined, { signal });
+      }
     } catch (e) {
+      if (signal?.aborted) return 'cancelled';
       this.logFor(key, '发送结果未知：' + clip(e.message, 120));
       return 'unknown';
     }

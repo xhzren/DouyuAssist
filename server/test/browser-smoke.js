@@ -71,6 +71,72 @@ const { Engine } = require('../src/engine');
     assert.equal(await engine.sendDanmu('room:test', 'retained', 300), 'unseen');
     assert.deepEqual(await page.evaluate(() => window.clicks), ['first', 'second', 'retained']);
     console.log('Verified 12s missing echo, nested text replacement and retained input in Chromium');
+    // Offline copy of the fan-color control states. A delayed palette must
+    // never cause duplicate sends or clicks on locked items / upgrade links.
+    for (const mode of ['available', 'locked', 'disabled', 'missing', 'absent', 'already', 'unchanged', 'open']) {
+      await page.evaluate(mode => {
+        document.body.innerHTML = `
+          <div class="Chat">
+          <div class="ChatToolBar"><div class="ChatFansBarrage">
+            <div class="FansBarrageSwitcher is-color00" title="粉丝弹幕">粉</div>
+            <div class="AssembleExpressHeader" hidden>
+              <button class="AssembleExpressHeader-close">×</button>
+              <div class="ChatFansBarragePop">
+                <ul class="FansBarrageColor">
+                  <li class="FansBarrageColor-item is-index1"><div class="FansBarrageColor-item-colorwrap is-color03">绿</div></li>
+                  <li class="FansBarrageColor-item is-index2"><div class="FansBarrageColor-item-colorwrap is-color02">蓝</div></li>
+                </ul>
+                <a class="upgrade">了解粉丝特权</a>
+              </div>
+            </div>
+          </div></div>
+          <textarea class="ChatSend-txt"></textarea>
+          <button class="ChatSend-button">发送</button></div>`;
+        const get = s => document.querySelector(s);
+        const toggle = get('.FansBarrageSwitcher');
+        const panel = get('.AssembleExpressHeader');
+        const item = get('.is-color02').parentElement;
+        const box = get('.ChatSend-txt');
+        const send = get('.ChatSend-button');
+        send.__reactPropsTest = { onClick() {} };
+        window.trace = [];
+        if (mode === 'locked') item.classList.add('is-lock');
+        if (mode === 'disabled') item.setAttribute('aria-disabled', 'true');
+        if (mode === 'already') toggle.className = 'FansBarrageSwitcher is-color02';
+        if (mode === 'missing') item.remove();
+        if (mode === 'open') panel.hidden = false;
+        toggle.onclick = () => {
+          window.trace.push('open');
+          setTimeout(() => { panel.hidden = false; }, 25);
+        };
+        get('.AssembleExpressHeader-close').onclick = () => {
+          window.trace.push('close');
+          panel.hidden = true;
+        };
+        get('.upgrade').onclick = get('.is-color03').onclick = () => window.trace.push('wrong');
+        item.onclick = () => {
+          window.trace.push('blue');
+          if (mode !== 'unchanged') setTimeout(() => {
+            item.classList.add('is-selected');
+            toggle.className = 'FansBarrageSwitcher is-color02';
+          }, 25);
+        };
+        if (mode === 'absent') get('.ChatFansBarrage').remove();
+        send.onclick = () => {
+          window.trace.push(box.value + (toggle.classList.contains('is-color02') ? ':blue' : ':original'));
+          box.value = '';
+        };
+      }, mode);
+      for (const text of ['first', 'next']) {
+        assert.equal(await engine.sendDanmu('room:test', text, 0), 'unchecked', mode);
+      }
+      const color = ['available', 'already', 'open'].includes(mode) ? ':blue' : ':original';
+      const steps = ['already', 'absent'].includes(mode) ? [] :
+        mode === 'open' ? ['blue'] :
+        ['available', 'unchanged'].includes(mode) ? ['open', 'blue', 'close'] : ['open', 'close'];
+      assert.deepEqual(await page.evaluate(() => window.trace), [...steps, 'first' + color, 'next' + color], mode);
+    }
+    console.log('Verified 8 fan-color states in Chromium, two messages per fixture');
     await engine.closeRoomPages();
     assert.equal(engine.context.pages().length, 1);
     await engine.browser.close();

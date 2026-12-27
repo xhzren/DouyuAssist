@@ -221,3 +221,43 @@ test('only a filled then cleared input in the original healthy chat can resolve 
   assert.equal(w.__dshSend('test', 12000), 'clicked|0');
   assert.equal(receipt(), 'changed');
 });
+
+test('stopping while opening the fan-color panel never proceeds to the input', async () => {
+  const engine = fakeEngine();
+  const page = await engine.ensurePage('room:1');
+  const controller = new AbortController();
+  const steps = [];
+  page.evaluate = async (_, args) => { steps.push(args[3]); return 'color-wait'; };
+  const action = engine.sendDanmu('room:1', 'text', 0, controller.signal);
+  await flush();
+  controller.abort();
+  assert.equal(await action, 'cancelled');
+  assert.deepEqual(steps, [0]);
+});
+
+test('a replacement page cannot inherit a pending fan-color selection', async () => {
+  const engine = fakeEngine();
+  const page = await engine.ensurePage('room:1');
+  let clicks = 0;
+  page.evaluate = async () => 'color-wait';
+  const action = engine.sendDanmu('room:1', 'text', 0);
+  await flush();
+  await engine.closePage('room:1');
+  const next = await engine.ensurePage('room:1');
+  next.evaluate = async () => { clicks++; return 'clicked|0'; };
+  assert.equal(await action, 'missing');
+  assert.equal(clicks, 0);
+});
+
+test('fan-color preparation never restarts after a send click with uncertain outcome', async () => {
+  const engine = fakeEngine();
+  const page = await engine.ensurePage('room:1');
+  const steps = [];
+  page.evaluate = async (_, args) => {
+    steps.push(args[3]);
+    if (args[3] < 2) return 'color-wait';
+    throw Error('page closed during send');
+  };
+  assert.equal(await engine.sendDanmu('room:1', 'text', 0), 'unknown');
+  assert.deepEqual(steps, [0, 1, 2]);
+});

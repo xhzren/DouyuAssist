@@ -32,7 +32,60 @@ public class WebViewEngine implements SendEngine {
 
     public static final String HELPERS_JS =
             "(function(){" +
-            "window.__dshSend=function(t,verifyMs){" +
+            // A color-wait response occurs only before touching the input or Send.
+            // The host owns the two short, cancellable waits for the panel and selection.
+            "var fan = null; " +
+            "function usable(node) { " +
+            "  if (!node || !node.getClientRects().length || " +
+            "      node.closest('.is-lock,.is-locked,.is-disabled,[disabled],[aria-disabled=true],[inert],[hidden]')) return false; " +
+            "  var style = window.getComputedStyle(node); " +
+            "  return style.visibility === 'visible' && style.pointerEvents !== 'none' && style.opacity !== '0'; " +
+            "} " +
+            "function finishColor(note) { " +
+            "  if (fan) { " +
+            "    fan.done = true; " +
+            "    if (fan.opened && fan.root) { " +
+            "      try { " +
+            "        var close = fan.root.querySelector('.AssembleExpressHeader-close'); " +
+            "        if (usable(close)) close.click(); " +
+            "      } catch (ignore) {} " +
+            "    } " +
+            "  } " +
+            "  try { console.log('[DSH] 粉丝弹幕：' + note); } catch (ignore) {} " +
+            "  return false; " +
+            "} " +
+            "function preferBlue(input, step) { " +
+            "  try { " +
+            "    if (!step) { " +
+            "      var chat = input.closest && input.closest('.Chat'); " +
+            "      if (!chat) return false; " +
+            "      var root = chat.querySelector('.ChatToolBar .ChatFansBarrage'); " +
+            "      if (fan && fan.done && fan.root === root && fan.room === location.pathname) return false; " +
+            "      fan = {input: input, root: root, room: location.pathname}; " +
+            "    } " +
+            "    var box = fan.root; " +
+            "    var toggle = box && box.querySelector('.FansBarrageSwitcher[title=\"粉丝弹幕\"]'); " +
+            "    if (!usable(toggle)) return finishColor('入口不可用，沿用当前颜色'); " +
+            "    if (toggle.classList.contains('is-color02')) return finishColor('已选蓝色'); " +
+            "    var list = box.querySelector('.ChatFansBarragePop .FansBarrageColor'); " +
+            "    if (!step && !usable(list)) { " +
+            "      fan.opened = true; " +
+            "      toggle.click(); " +
+            "      return true; " +
+            "    } " +
+            "    var blue = usable(list) && list.querySelector('.FansBarrageColor-item-colorwrap.is-color02'); " +
+            "    var item = blue && blue.closest('.FansBarrageColor-item'); " +
+            "    if (item && item.classList.contains('is-selected')) return finishColor('已选蓝色'); " +
+            "    if (fan.picked) return finishColor('蓝色未确认，沿用当前颜色'); " +
+            "    if (!item || !usable(item) || !usable(blue)) return finishColor('蓝色锁定或不可用，沿用当前颜色'); " +
+            "    fan.picked = true; " +
+            "    blue.click(); " +
+            "    return true; " +
+            "  } catch (ignore) { " +
+            "    return finishColor('选色不可用，沿用当前颜色'); " +
+            "  } " +
+            "} " +
+            "window.__dshSend=function(t,verifyMs,step){" +
             "var el=document.querySelector('.ChatSend-txt'),btn=document.querySelector('.ChatSend-button');" +
             "if(!el||!btn)return 'notfound';" +
             "var pk=null,ks=Object.keys(btn);" +
@@ -53,6 +106,8 @@ public class WebViewEngine implements SendEngine {
             "return 'reconnecting';}" +
             "return 'gray|'+window.__dshState();" +
             "}" +
+            "if(step&&(!fan||fan.input!==el||fan.room!==location.pathname))return 'notready';" +
+            "if(preferBlue(el,step))return 'color-wait';" +
             "var c0=(typeof window.__dshMatch==='function')?window.__dshMatch(t):0;" +
             "el.focus();" +
             "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){el.value=t;el.dispatchEvent(new Event('input',{bubbles:true}));}" +
@@ -363,14 +418,25 @@ public class WebViewEngine implements SendEngine {
 
     @Override
     public void sendDanmu(final String text, final long verifyMs, final SendCallback cb) {
+        sendWithColor(text, verifyMs, cb, 0);
+    }
+
+    private void sendWithColor(final String text, final long verifyMs, final SendCallback cb, final int step) {
         String js = "(function(){try{"
                 + "if(typeof window.__dshSend!=='function'){" + HELPERS_JS + "}"
-                + "return String(window.__dshSend(" + JSONObject.quote(text) + "," + verifyMs + "));"
+                + "return String(window.__dshSend(" + JSONObject.quote(text) + "," + verifyMs + "," + step + "));"
                 + "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}})()";
         evaluate(js, 15000L, new EvalCallback() {
             @Override public void onResult(String value) {
                 String result = unquote(value);
                 if (result.isEmpty()) result = "unknown";
+                if ("color-wait".equals(result) && step < 2) {
+                    // Cancelled with all other callbacks on pause, stop or navigation.
+                    main.postDelayed(new Runnable() {
+                        @Override public void run() { sendWithColor(text, verifyMs, cb, step + 1); }
+                    }, 250L);
+                    return;
+                }
                 logs.add("发送脚本 → " + clip(result, 120));
                 if (!result.startsWith("clicked|")) {
                     cb.onResult(result);
