@@ -18,6 +18,10 @@ async function api(path, opts) {
 }
 
 function showLogin() {
+  S.overview = null;
+  endRestart();
+  restartedId = null;
+  restartHint(restartHelp);
   clearInterval(timerOv); clearInterval(timerLog); clearInterval(timerPv);
   timerOv = timerLog = timerPv = null;
   $('loginView').classList.remove('hidden');
@@ -67,6 +71,8 @@ async function loadOverview() {
   loadingOverview = true;
   try {
     const j = await api('/api/overview');
+    if (!j.ok || !j.session) throw new Error('控制台正在重新连接');
+    serviceStatus(j);
     S.overview = j; S.media = !!j.mediaEnabled;
     $('loginChip').textContent = j.loggedIn ? '已登录' : '未登录';
     $('loginChip').className = 'chip ' + (j.loggedIn ? 'ok' : 'bad');
@@ -129,6 +135,90 @@ async function loadLogs() {
   finally { loadingLogs = false; }
 }
 $('logClear').onclick = async () => { await api('/api/logs/clear', { method: 'POST' }); S.logLines = []; S.lastSeq = 0; $('allLogs').innerHTML = ''; $('homeLogs').innerHTML = ''; };
+
+// ---------- service restart ----------
+let restartPending = null;
+let restartedId = null;
+const restartHelp = $('restartHint').textContent;
+
+function restartHint(text, kind = '') {
+  $('restartHint').textContent = text;
+  $('restartHint').dataset.kind = kind;
+}
+
+function endRestart() {
+  if (restartPending) clearTimeout(restartPending.timer);
+  restartPending = null;
+  $('restartLabel').textContent = '重启服务';
+  $('restartBtn').disabled = !S.overview?.canRestart;
+}
+
+function serviceStatus(j) {
+  const previousId = S.overview?.instanceId;
+  if (previousId && previousId !== j.instanceId) {
+    S.lastSeq = 0;
+    S.logLines = [];
+    $('homeLogs').textContent = $('allLogs').textContent = '';
+    refreshTasks();
+    refreshNovels();
+  }
+  if (!j.canRestart || !j.instanceId) {
+    endRestart();
+    $('restartBtn').disabled = true;
+    restartHint('当前服务不支持网页重启，请检查启动方式。', 'error');
+    return;
+  }
+  if (restartPending) {
+    if (j.instanceId === restartPending.id) return;
+    endRestart();
+    restartedId = j.instanceId;
+  }
+  $('restartBtn').disabled = false;
+  if (restartedId === j.instanceId) {
+    const ready = j.browserStatus === 'ready';
+    restartHint(ready ? '服务已重启，浏览器已就绪。请核对进度后再启动任务。' :
+      '服务已重启，' + (j.browserStatus === 'starting' ? '浏览器正在启动…' : '浏览器正在恢复，请查看日志。'),
+      ready ? 'ok' : '');
+    if (ready) restartedId = null;
+  }
+}
+
+$('restartBtn').onclick = async () => {
+  const j = S.overview;
+  if (restartPending || !j?.canRestart || !j.instanceId) return;
+  const active = j.session.active || j.trialActive;
+  const warning = active ? '当前任务或试发将停止，尚未确认的内容可能已经发出。\n' : '';
+  if (!confirm('确认重启斗鱼助手服务？\n' + warning +
+      '网页会短暂断开。已保存的任务和小说进度将保留，重启后不会自动发送。')) return;
+  const pending = restartPending = { id: j.instanceId };
+  restartedId = null;
+  $('restartBtn').disabled = true;
+  $('restartLabel').textContent = '重启中…';
+  restartHint('正在重启，网页会自动重新连接…');
+  pending.timer = setTimeout(() => {
+    if (restartPending !== pending) return;
+    endRestart();
+    restartHint('等待重启超时，请检查服务状态。网页仍在尝试连接。', 'error');
+  }, 45000);
+  try {
+    const result = await api('/api/service/restart', {
+      method: 'POST',
+      headers: { 'X-DouyuAssist-Restart': pending.id, 'X-Stop-Active': active ? 'yes' : 'no' }
+    });
+    if (restartPending === pending && !result.restarting) {
+      restartHint('未收到重启确认，正在检查服务状态…');
+    }
+  } catch (e) {
+    if (restartPending !== pending) return;
+    // A dropped connection may mean shutdown has already begun. Never resend.
+    if (e instanceof TypeError) {
+      restartHint('连接已中断，正在等待服务重新连接…');
+      return;
+    }
+    endRestart();
+    restartHint(e.message, 'error');
+  }
+};
 
 // ---------- login / qr ----------
 $('qrBtn').onclick = async () => {

@@ -1,5 +1,31 @@
 'use strict';
 
+// Keep the same entry point for npm, direct Node and systemd. The supervisor
+// never accepts commands from HTTP. Only a deliberate worker exit can restart it.
+const RESTART_EXIT = 75;
+const worker = require.main === module && process.argv[2] === '--web-worker' && !!process.send;
+if (require.main === module && !worker) {
+  const { fork } = require('node:child_process');
+  let child, stopping = false;
+  function launch() {
+    child = fork(__filename, ['--web-worker'], { stdio: 'inherit' });
+    child.once('error', e => console.error('Web 服务进程异常', e.message));
+    child.once('close', code => {
+      if (!stopping && code === RESTART_EXIT) launch();
+      else process.exitCode = stopping ? 0 : (code ?? 1);
+    });
+  }
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    child.kill('SIGTERM');
+  }
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  launch();
+  return;
+}
+
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -12,6 +38,8 @@ const { BrowserMonitor } = require('./monitor');
 const ROOT = path.join(__dirname, '..');
 const DATA = process.env.DATA_DIR || path.join(ROOT, 'data');
 const PORT = Number(process.env.PORT || 8899);
+const instanceId = crypto.randomUUID();
+let closing = false;
 fs.mkdirSync(DATA, { recursive: true });
 
 // ---- config & auth ----
@@ -79,6 +107,7 @@ async function readBody(req, max) {
     if (len > (max || 8 * 1024 * 1024)) throw new Error('请求体过大');
     chunks.push(c);
   }
+  if (closing) throw new Error('服务正在重启或停止');
   return Buffer.concat(chunks);
 }
 async function readJson(req) {
@@ -111,6 +140,7 @@ function novelBrief(n) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (closing) return fail(res, 503, '服务正在重启或停止');
     const u = new URL(req.url, 'http://x');
     const p = u.pathname;
     if (p === '/api/login' && req.method === 'POST') {
@@ -144,8 +174,27 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         ok: true, loggedIn: !!engine.isLoggedInCached, url: engine.currentUrl(), mediaEnabled: engine.mediaEnabled,
         session: core.session.snapshot(), port: PORT,
+        instanceId, canRestart: worker && process.connected, trialActive: !!core.session.trial,
         browserStatus: monitor.status, pageCount: engine.pages.size
       });
+    }
+    if (p === '/api/service/restart') {
+      if (req.method !== 'POST') return fail(res, 405, '请使用 POST');
+      if (!worker || !process.connected) return fail(res, 503, '当前启动方式不支持网页重启');
+      // The same-origin client must confirm this instance, never a later one.
+      if (req.headers['x-douyuassist-restart'] !== instanceId) {
+        return fail(res, 409, '服务状态已更新，请刷新后重试');
+      }
+      if ((core.session.isActive() || core.session.trial) && req.headers['x-stop-active'] !== 'yes') {
+        return fail(res, 409, '有任务或试发正在进行，请核对后再次确认重启');
+      }
+      if (core.session.pendingProgress) {
+        try { novels.save(); }
+        catch { return fail(res, 503, '小说进度尚未保存，已取消重启，请检查存储'); }
+      }
+      res.setHeader('Connection', 'close');
+      send(res, 202, { ok: true, restarting: true });
+      return shutdown(true);
     }
     if (monitor.status !== 'ready' && ['/api/qr', '/api/qr/refresh', '/api/room', '/api/media', '/api/js'].includes(p)) {
       return fail(res, 503, '浏览器尚未就绪，请查看日志');
@@ -347,18 +396,27 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-async function shutdown() {
-  logs.add('服务停止');
-  const forceExit = setTimeout(() => process.exit(1), 12000);
+async function shutdown(restart = false) {
+  if (closing) return;
+  closing = true;
+  logs.add(restart ? '正在重启斗鱼助手服务' : '服务停止');
+  const exitCode = restart ? RESTART_EXIT : 0;
+  const forceExit = setTimeout(() => process.exit(restart ? RESTART_EXIT : 1), 12000);
   forceExit.unref();
-  server.close();
+  const drained = new Promise(resolve => server.close(resolve));
   server.closeIdleConnections?.();
-  await monitor.stop();
+  try {
+    await Promise.all([drained, monitor.stop()]);
+  } catch (e) {
+    console.error('清理服务时发生错误', e.message);
+  }
+  process.exit(exitCode);
 }
 
 if (require.main === module) {
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
+  process.on('SIGTERM', () => shutdown());
+  process.on('SIGINT', () => shutdown());
+  process.on('disconnect', () => shutdown());
   server.listen(PORT, '0.0.0.0', () => {
     console.log('DouyuAssist web listening on ' + PORT);
     monitor.start();

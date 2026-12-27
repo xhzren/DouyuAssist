@@ -24,7 +24,13 @@ textarea { min-height:70px; resize:vertical; font-family:inherit; }
 button { background:#232a33; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 12px; font-size:14px; cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
 button.danger { color:#ff8b8f; }
-button:disabled { opacity:.5; }
+button:disabled { opacity:.5; cursor:default; }
+.service-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.service-head h2 { margin:0; }
+#restartBtn { display:inline-flex; align-items:center; gap:6px; min-height:40px; }
+#restartHint { margin:8px 0 0; }
+#restartHint[data-kind="error"] { color:#ff8b8f; }
+#restartHint[data-kind="ok"] { color:#5ee08b; }
 .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
 .row > * { flex:1; }
 .row > button { flex:0 0 auto; }
@@ -226,6 +232,16 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
 </section>
 
 <section id="tab-me">
+  <div class="card">
+    <div class="service-head">
+      <h2>服务管理</h2>
+      <button id="restartBtn" type="button" disabled aria-describedby="restartHint">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5"/></svg>
+        <span id="restartLabel">重启服务</span>
+      </button>
+    </div>
+    <p class="small" id="restartHint" role="status" aria-live="polite">重启斗鱼助手和浏览器。任务会停止，已保存的进度保留。</p>
+  </div>
   <div class="card">
     <h2>日志（全部）</h2>
     <div class="btns"><button class="danger" id="logClear">清空</button></div>

@@ -44,6 +44,12 @@ PORT=8899 DATA_DIR=./data APP_PASSWORD=你的访问密码 npm start
 - `public/index.html`、`public/app.js` — 网页控制台
 - `deploy/douyuassist.service` — systemd 单元示例
 
+## 从网页重启
+
+在「我的 → 服务管理」点「重启服务」。确认后当前任务和试发会停止，网页自动重新连接。已保存的进度和登录文件保留，内存日志会清空。重启后请核对下一句，手动启动需要的任务。
+
+使用原有的 `npm start`、`node src/server.js` 或示例 systemd 单元即可。入口进程只负责管理网页子进程。重启时等原子进程退出再启动新进程，无需授予网页系统管理权限。现有安装首次升级仍需按原部署方式重新启动。网页服务已无法连接时请使用下方的 systemd 命令。
+
 ## systemd 部署
 
 ```bash

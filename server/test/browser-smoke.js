@@ -143,6 +143,42 @@ const { Engine } = require('../src/engine');
     assert.equal(engine.pages.size, 0);
     await engine.start();
     assert.ok(engine.pageOf('main'));
+    // Use the production web entry point and two real browser instances.
+    // The local service has a temporary data dir and no Douyu account.
+    const service = await require('./local-service').startService(process.env.CHROME_PATH);
+    try {
+      const ui = engine.pageOf('main');
+      await ui.setViewportSize({ width: 360, height: 740 });
+      await ui.goto(service.url);
+      await ui.locator('#pw').fill(service.password);
+      await ui.locator('#pwBtn').click();
+      await ui.getByRole('button', { name: '我的', exact: true }).click();
+      await ui.waitForFunction(() => !document.querySelector('#restartBtn').disabled);
+      assert.ok(await ui.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      const button = ui.getByRole('button', { name: '重启服务', exact: true });
+      const oldId = (await service.waitForService()).instanceId;
+      let requests = 0;
+      ui.on('request', req => {
+        if (req.url().endsWith('/api/service/restart')) requests++;
+      });
+      ui.once('dialog', dialog => dialog.dismiss());
+      await button.click();
+      assert.equal(requests, 0);
+      assert.equal((await service.waitForService()).instanceId, oldId);
+      ui.once('dialog', dialog => dialog.accept());
+      const ack = ui.waitForResponse(r => r.url().endsWith('/api/service/restart'));
+      await button.click();
+      assert.equal((await ack).status(), 202);
+      await ui.getByText('服务已重启，浏览器已就绪', { exact: false }).waitFor({ timeout: 40000 });
+      assert.equal(requests, 1);
+      assert.ok(await button.isEnabled());
+      const after = await service.waitForService(oldId);
+      assert.equal(after.browserStatus, 'ready');
+      assert.equal(after.session.active, false);
+      console.log('Verified mobile restart button, cancel, single restart, browser recovery and auto-reconnect');
+    } finally {
+      await service.stop();
+    }
     console.log('Chromium smoke test passed');
   } finally {
     await engine.close();
