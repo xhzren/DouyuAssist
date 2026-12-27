@@ -24,7 +24,13 @@ textarea { min-height:70px; resize:vertical; font-family:inherit; }
 button { background:#232a33; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 12px; font-size:14px; cursor:pointer; }
 button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
 button.danger { color:#ff8b8f; }
-button:disabled { opacity:.5; }
+button:disabled { opacity:.5; cursor:default; }
+.service-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.service-head h2 { margin:0; }
+#restartBtn { display:inline-flex; align-items:center; gap:6px; min-height:40px; }
+#restartHint { margin:8px 0 0; }
+#restartHint[data-kind="error"] { color:#ff8b8f; }
+#restartHint[data-kind="ok"] { color:#5ee08b; }
 .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
 .row > * { flex:1; }
 .row > button { flex:0 0 auto; }
@@ -156,7 +162,7 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
       <option value="progress">当前进度</option>
       <option value="start">从头开始</option>
     </select>
-    <label><input type="checkbox" id="tConfirm" style="width:auto" checked> 确认发送（查弹幕列表是否出现；确认时间=发送间隔）</label>
+    <label><input type="checkbox" id="tConfirm" style="width:auto" checked> 检查发送结果（等待一个发送间隔。列表未匹配时，若原输入框已清空且聊天状态正常，记为未确认并继续，否则暂停核对）</label>
     <div class="btns">
       <button class="primary" id="tSave">保存</button>
       <button id="tReset">清空表单</button>
@@ -182,14 +188,15 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
     <p class="small" id="ndMeta"></p>
     <div class="next" id="ndNext"></div>
     <h3>切句规则</h3>
+    <p class="small">超长时，在字数上限内的最后一个断句标点处分段。为保留完整短句，分段可以短于最少字数。</p>
     <div class="row">
       <div><label>最少字数（1–50）</label><input id="ndMin" type="number"></div>
       <div><label>最多字数（1–50）</label><input id="ndMax" type="number"></div>
     </div>
     <label>断句标点（可修改，留空=不按标点断句）</label><input id="ndPunct">
-    <label><input type="checkbox" id="ndKeep" style="width:auto"> 保留标点</label>
+    <label><input type="checkbox" id="ndKeep" style="width:auto"> 保留标点（关闭后用空格代替标点，连续空格合并）</label>
     <label><input type="checkbox" id="ndSkip" style="width:auto"> 跳过章节标题行（第 X 章 …）</label>
-    <div class="btns"><button class="primary" id="ndSaveRule">保存切句规则</button></div>
+    <div class="btns"><button class="primary" id="ndSaveRule">保存并重新切句</button></div>
     <h3>发送设置</h3>
     <label>绑定房间（多个用逗号分隔）</label><input id="ndRoom" placeholder="如 9999, 288016">
     <div class="row">
@@ -207,7 +214,7 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
       <div><label>N</label><input id="ndEndCount" type="number"></div>
       <div><label>起始位置</label><select id="ndStart"><option value="progress">当前进度</option><option value="start">从头开始</option></select></div>
     </div>
-    <label><input type="checkbox" id="ndConfirm" style="width:auto"> 确认发送（查弹幕列表是否出现；确认时间=发送间隔）</label>
+    <label><input type="checkbox" id="ndConfirm" style="width:auto"> 检查发送结果（等待一个发送间隔。列表未匹配时，若原输入框已清空且聊天状态正常，记为未确认并继续，否则暂停核对）</label>
     <div class="btns">
       <button class="primary" id="ndSaveSet">保存发送设置</button>
       <button id="ndStartBtn">开始发送</button>
@@ -225,6 +232,16 @@ pre.snap { white-space:pre-wrap; word-break:break-all; margin:0; font-size:13px;
 </section>
 
 <section id="tab-me">
+  <div class="card">
+    <div class="service-head">
+      <h2>服务管理</h2>
+      <button id="restartBtn" type="button" disabled aria-describedby="restartHint">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5"/></svg>
+        <span id="restartLabel">重启服务</span>
+      </button>
+    </div>
+    <p class="small" id="restartHint" role="status" aria-live="polite">重启斗鱼助手和浏览器。任务会停止，已保存的进度保留。</p>
+  </div>
   <div class="card">
     <h2>日志（全部）</h2>
     <div class="btns"><button class="danger" id="logClear">清空</button></div>

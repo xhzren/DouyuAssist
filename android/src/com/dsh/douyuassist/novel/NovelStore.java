@@ -284,10 +284,10 @@ public class NovelStore {
         if (n == null) return;
         String text = text(n);
         int[] oldStarts = starts(n);
-        int[] oldLen = {oldStarts.length};
+        boolean finished = n.chunkCount > 0 && n.progressChunk >= n.chunkCount;
         int off = 0;
-        if (oldLen[0] > 0) {
-            int pi = Math.max(0, Math.min(n.progressChunk, oldLen[0] - 1));
+        if (oldStarts.length > 0) {
+            int pi = Math.max(0, Math.min(n.progressChunk, oldStarts.length - 1));
             off = oldStarts[pi];
         }
         Chunker.Result r = Chunker.chunk(text, n.rule());
@@ -298,7 +298,7 @@ public class NovelStore {
         }
         if (r.chunks.length > 0 && np >= r.chunks.length) np = r.chunks.length - 1;
         if (r.chunks.length == 0) np = 0;
-        n.progressChunk = np;
+        n.progressChunk = finished ? n.chunkCount : np;
         save();
     }
 

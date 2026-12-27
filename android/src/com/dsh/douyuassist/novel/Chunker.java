@@ -2,18 +2,17 @@ package com.dsh.douyuassist.novel;
 
 import org.json.JSONObject;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 
 /**
- * Novel text normalization + sentence chunking (5..20 code points, punctuation aware),
+ * Novel text normalization + sentence chunking (bounded by code points, punctuation aware),
  * chapter-title detection and chunk index mapping.
  */
 public class Chunker {
-    public static final String PUNCT = "。！？!?；;，,、…：:";
-    public static final String CLOSERS = "”’」』）)】》\"'";
+    public static final String PUNCT = "。！？!?；;，,、…：:.";
+    public static final String CLOSERS = "”’」』）)】》〉〕］｝]}\"'";
     public static final String SECONDARY = "，,、；;：:";
     private static final Pattern CHAPTER = Pattern.compile(
             "^\\s*(第[0-9零一二三四五六七八九十百千万两〇]{1,8}[章回节卷]|Chapter\\s+\\d+).{0,30}$");
@@ -56,12 +55,6 @@ public class Chunker {
         public List<String> chapterTitles = new ArrayList<String>();
     }
 
-    private static class Seg {
-        String s;
-        int start;
-        Seg(String s, int start) { this.s = s; this.start = start; }
-    }
-
     public static boolean isChapterTitle(String line) {
         if (line == null) return false;
         return CHAPTER.matcher(line).matches();
@@ -101,11 +94,12 @@ public class Chunker {
 
     public static Result chunk(String text, Rule rule) {
         Rule rl = rule == null ? new Rule() : rule;
-        int min = clamp(rl.minLen, 1, 50);
-        int max = clamp(rl.maxLen, min, 50);
+        int max = clamp(rl.maxLen, 1, 50);
+        int min = clamp(rl.minLen, 1, max);
         String punct = rl.punct == null ? PUNCT : rl.punct;
-
-        List<Seg> segs = new ArrayList<Seg>();
+        List<String> chunks = new ArrayList<String>();
+        List<Integer> starts = new ArrayList<Integer>();
+        int previousLength = 0;
         List<Integer> chapterOffsets = new ArrayList<Integer>();
         List<String> chapterTitles = new ArrayList<String>();
 
@@ -124,96 +118,35 @@ public class Chunker {
                 if (chap) {
                     chapterOffsets.add(lead);
                     chapterTitles.add(line);
+                    previousLength = 0;
                 }
                 if (!chap || !rl.skipTitles) {
-                    int i = 0;
-                    int L = line.length();
-                    while (i < L) {
-                        int j = i;
-                        while (j < L) {
-                            char ch = line.charAt(j);
-                            j++;
-                            if (punct.indexOf(ch) >= 0) {
-                                while (j < L && (punct.indexOf(line.charAt(j)) >= 0
-                                        || CLOSERS.indexOf(line.charAt(j)) >= 0)) j++;
-                                break;
+                    int start = 0;
+                    while (start < line.length()) {
+                        int cut = nextCut(line, start, min, max, punct);
+                        String raw = line.substring(start, cut);
+                        String piece = rl.keepPunct ? raw.trim() : spacePunctuation(raw, punct);
+                        if (!piece.isEmpty()) {
+                            int length = cpLen(raw);
+                            // Only join whole short lines within the same chapter.
+                            if (start == 0 && cut == line.length() && previousLength > 0
+                                    && previousLength < min && previousLength + 1 + length <= max) {
+                                int last = chunks.size() - 1;
+                                chunks.set(last, chunks.get(last) + " " + piece);
+                                previousLength += 1 + length;
+                            } else {
+                                chunks.add(piece);
+                                starts.add(lead + start);
+                                previousLength = length;
                             }
                         }
-                        String raw = line.substring(i, j);
-                        int segStart = lead + i;
-                        i = j;
-                        if (!rl.keepPunct) raw = stripPunct(raw, punct);
-                        if (raw.trim().length() == 0) continue;
-                        splitToMax(segs, raw, segStart, max, punct);
+                        start = cut;
+                        while (start < line.length() && isSpace(line.charAt(start))) start++;
                     }
+                    if (chap) previousLength = 0;
                 }
             }
             pos = end + 1;
-        }
-
-        // Merge segments into 5..20 chunks.
-        List<String> chunks = new ArrayList<String>();
-        List<Integer> starts = new ArrayList<Integer>();
-        ArrayDeque<Seg> q = new ArrayDeque<Seg>(segs);
-        StringBuilder buf = new StringBuilder();
-        int bufStart = -1;
-        while (!q.isEmpty()) {
-            Seg sg = q.pollFirst();
-            if (buf.length() == 0) {
-                bufStart = sg.start;
-                buf.append(sg.s);
-                continue;
-            }
-            int bl = cpLen(buf);
-            if (bl < min) {
-                int room = max - bl;
-                if (cpLen(sg.s) <= room) {
-                    buf.append(sg.s);
-                    continue;
-                }
-                int prefixChars = charLenCps(sg.s, 0, room);
-                if (prefixChars > 0) buf.append(sg.s, 0, prefixChars);
-                emit(chunks, starts, buf, bufStart);
-                String rest = prefixChars < sg.s.length() ? sg.s.substring(prefixChars) : "";
-                if (rest.length() > 0) q.addFirst(new Seg(rest, sg.start + prefixChars));
-                buf.setLength(0);
-                bufStart = -1;
-                continue;
-            }
-            if (bl + cpLen(sg.s) <= max) {
-                buf.append(sg.s);
-                continue;
-            }
-            emit(chunks, starts, buf, bufStart);
-            buf.setLength(0);
-            bufStart = sg.start;
-            buf.append(sg.s);
-        }
-        if (buf.length() > 0) emit(chunks, starts, buf, bufStart);
-
-        // Last chunk shorter than min: merge back or borrow chars from previous.
-        while (chunks.size() > 1) {
-            int li = chunks.size() - 1;
-            String last = chunks.get(li);
-            int ll = cpLen(last);
-            if (ll >= min) break;
-            String prev = chunks.get(li - 1);
-            int pl = cpLen(prev);
-            int need = min - ll;
-            if (pl + ll <= max) {
-                chunks.set(li - 1, prev + last);
-                chunks.remove(li);
-                starts.remove(li);
-            } else {
-                int take = Math.min(need, pl - min);
-                if (take <= 0) break;
-                int cutChars = charLenCps(prev, 0, pl - take);
-                String head = prev.substring(0, cutChars);
-                String tail = prev.substring(cutChars);
-                chunks.set(li - 1, head);
-                chunks.set(li, tail + last);
-                starts.set(li, starts.get(li - 1) + cutChars);
-            }
         }
 
         Result r = new Result();
@@ -239,47 +172,58 @@ public class Chunker {
         return r;
     }
 
-    private static void splitToMax(List<Seg> segs, String s, int start, int max, String punct) {
-        if (cpLen(s) <= max) {
-            segs.add(new Seg(s, start));
-            return;
+    // Match server/src/chunker.js. Find boundaries on the original text so
+    // hiding punctuation cannot change the source offsets or split a surrogate pair.
+    private static int nextCut(String line, int start, int min, int max, String punct) {
+        int end = start, best = -1;
+        for (int count = 0; end < line.length() && count < max; count++) {
+            int cp = line.codePointAt(end);
+            boolean boundary = punct.indexOf(cp) >= 0 || (end == best && CLOSERS.indexOf(cp) >= 0);
+            end += Character.charCount(cp);
+            if (boundary) best = end;
         }
-        int off = 0;
-        while (off < s.length()) {
-            int rem = cpLen(s, off);
-            if (rem <= max) {
-                segs.add(new Seg(s.substring(off), start + off));
-                break;
+        if (end == line.length()) return end;
+        if (best > start) return best;
+        // Balance short tails only if no natural break exists. Bound the scan.
+        if (line.length() - end < 2 * min) {
+            int tail = cpLen(line, end);
+            if (tail < min && max > min) {
+                return start + charLenCps(line, start, Math.max(min, max + tail - min));
             }
-            int cut = off + charLenCps(s, off, max);
-            int best = -1;
-            for (int k = cut - 1; k > off + 2; k--) {
-                if (punct.indexOf(s.charAt(k - 1)) >= 0) {
-                    best = k;
-                    break;
-                }
-            }
-            if (best > off) cut = best;
-            String piece = s.substring(off, cut);
-            if (piece.trim().length() > 0) segs.add(new Seg(piece, start + off));
-            off = cut;
+        }
+        return end;
+    }
+
+    private static boolean isPunctuation(int cp) {
+        switch (Character.getType(cp)) {
+            case Character.CONNECTOR_PUNCTUATION:
+            case Character.DASH_PUNCTUATION:
+            case Character.START_PUNCTUATION:
+            case Character.END_PUNCTUATION:
+            case Character.INITIAL_QUOTE_PUNCTUATION:
+            case Character.FINAL_QUOTE_PUNCTUATION:
+            case Character.OTHER_PUNCTUATION:
+                return true;
+            default:
+                return false;
         }
     }
 
-    private static void emit(List<String> chunks, List<Integer> starts, StringBuilder buf, int start) {
-        String s = buf.toString().trim();
-        if (s.length() == 0) return;
-        chunks.add(s);
-        starts.add(start);
-    }
-
-    private static String stripPunct(String s, String punct) {
-        StringBuilder sb = new StringBuilder(s.length());
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (punct.indexOf(c) < 0 && CLOSERS.indexOf(c) < 0) sb.append(c);
+    private static String spacePunctuation(String raw, String punct) {
+        StringBuilder out = new StringBuilder(raw.length());
+        boolean pendingSpace = false;
+        for (int i = 0; i < raw.length();) {
+            int cp = raw.codePointAt(i);
+            i += Character.charCount(cp);
+            if (punct.indexOf(cp) >= 0 || isPunctuation(cp) || (cp <= 0xffff && isSpace((char) cp))) {
+                pendingSpace = true;
+            } else {
+                if (pendingSpace && out.length() != 0) out.append(' ');
+                out.appendCodePoint(cp);
+                pendingSpace = false;
+            }
         }
-        return sb.toString();
+        return out.toString();
     }
 
     private static boolean isSpace(char c) {

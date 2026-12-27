@@ -1,5 +1,31 @@
 'use strict';
 
+// Keep the same entry point for npm, direct Node and systemd. The supervisor
+// never accepts commands from HTTP. Only a deliberate worker exit can restart it.
+const RESTART_EXIT = 75;
+const worker = require.main === module && process.argv[2] === '--web-worker' && !!process.send;
+if (require.main === module && !worker) {
+  const { fork } = require('node:child_process');
+  let child, stopping = false;
+  function launch() {
+    child = fork(__filename, ['--web-worker'], { stdio: 'inherit' });
+    child.once('error', e => console.error('Web 服务进程异常', e.message));
+    child.once('close', code => {
+      if (!stopping && code === RESTART_EXIT) launch();
+      else process.exitCode = stopping ? 0 : (code ?? 1);
+    });
+  }
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    child.kill('SIGTERM');
+  }
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  launch();
+  return;
+}
+
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -7,17 +33,20 @@ const crypto = require('crypto');
 const { Logs, TaskStore, NovelStore, TASK_DEFAULT, NOVEL_DEFAULT, uid } = require('./store');
 const { Engine } = require('./engine');
 const { Session, normalizeRooms } = require('./session');
+const { BrowserMonitor } = require('./monitor');
 
 const ROOT = path.join(__dirname, '..');
 const DATA = process.env.DATA_DIR || path.join(ROOT, 'data');
 const PORT = Number(process.env.PORT || 8899);
+const instanceId = crypto.randomUUID();
+let closing = false;
 fs.mkdirSync(DATA, { recursive: true });
 
 // ---- config & auth ----
 const cfgPath = path.join(DATA, 'config.json');
 let cfg = {};
 try { if (fs.existsSync(cfgPath)) cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch (e) { /* ignore */ }
-if (!cfg.password) {
+if (!process.env.APP_PASSWORD && !cfg.password) {
   cfg.password = crypto.randomBytes(6).toString('base64url');
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 1));
   console.log('生成访问密码: ' + cfg.password);
@@ -51,22 +80,16 @@ core.onChange = () => { /* 前端轮询 snapshot，无需推送 */ };
 
 const engine = new Engine({
   dataDir: DATA, logs,
-  onEvent: (name, arg) => {
-    if (name === 'console') core.session.onConsole(arg);
+  onEvent: name => {
+    if (name === 'disconnected') monitor.disconnected();
   }
 });
 core.engine = engine;
-engine.isLoggedInCached = false;
+const monitor = new BrowserMonitor(engine, core.session, logs);
 
-let loginTimer = null;
-async function pollLogin() {
-  const ok = await engine.checkLoggedIn();
-  if (ok !== engine.isLoggedInCached) {
-    engine.isLoggedInCached = ok;
-    logs.add(ok ? '检测到登录成功' : '登录已失效');
-    if (ok) await engine.saveState();
-    core.session.onLoginChanged(ok);
-  }
+function novelInUse(n) {
+  return core.session.isActive() && core.session.task?.type === 'novel' &&
+    core.session.task.novelIds?.includes(n.id);
 }
 
 function send(res, code, obj) {
@@ -84,6 +107,7 @@ async function readBody(req, max) {
     if (len > (max || 8 * 1024 * 1024)) throw new Error('请求体过大');
     chunks.push(c);
   }
+  if (closing) throw new Error('服务正在重启或停止');
   return Buffer.concat(chunks);
 }
 async function readJson(req) {
@@ -115,9 +139,10 @@ function novelBrief(n) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const u = new URL(req.url, 'http://x');
-  const p = u.pathname;
   try {
+    if (closing) return fail(res, 503, '服务正在重启或停止');
+    const u = new URL(req.url, 'http://x');
+    const p = u.pathname;
     if (p === '/api/login' && req.method === 'POST') {
       const b = await readJson(req);
       if (String(b.password || '') !== PASSWORD) return fail(res, 401, '密码错误');
@@ -148,8 +173,31 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/overview' && req.method === 'GET') {
       return send(res, 200, {
         ok: true, loggedIn: !!engine.isLoggedInCached, url: engine.currentUrl(), mediaEnabled: engine.mediaEnabled,
-        session: core.session.snapshot(), port: PORT
+        session: core.session.snapshot(), port: PORT,
+        instanceId, canRestart: worker && process.connected, trialActive: !!core.session.trial,
+        browserStatus: monitor.status, pageCount: engine.pages.size
       });
+    }
+    if (p === '/api/service/restart') {
+      if (req.method !== 'POST') return fail(res, 405, '请使用 POST');
+      if (!worker || !process.connected) return fail(res, 503, '当前启动方式不支持网页重启');
+      // The same-origin client must confirm this instance, never a later one.
+      if (req.headers['x-douyuassist-restart'] !== instanceId) {
+        return fail(res, 409, '服务状态已更新，请刷新后重试');
+      }
+      if ((core.session.isActive() || core.session.trial) && req.headers['x-stop-active'] !== 'yes') {
+        return fail(res, 409, '有任务或试发正在进行，请核对后再次确认重启');
+      }
+      if (core.session.pendingProgress) {
+        try { novels.save(); }
+        catch { return fail(res, 503, '小说进度尚未保存，已取消重启，请检查存储'); }
+      }
+      res.setHeader('Connection', 'close');
+      send(res, 202, { ok: true, restarting: true });
+      return shutdown(true);
+    }
+    if (monitor.status !== 'ready' && ['/api/qr', '/api/qr/refresh', '/api/room', '/api/media', '/api/js'].includes(p)) {
+      return fail(res, 503, '浏览器尚未就绪，请查看日志');
     }
     if (p === '/api/qr' && req.method === 'POST') {
       const data = await engine.getQr();
@@ -178,7 +226,7 @@ const server = http.createServer(async (req, res) => {
       const b = await readJson(req);
       const room = String(b.room || '').replace(/[^0-9a-zA-Z]/g, '');
       if (!room) return fail(res, 400, '房间号为空');
-      engine.loadUrl('https://www.douyu.com/' + room);
+      if (!await engine.loadUrl('https://www.douyu.com/' + room)) return fail(res, 502, '打开直播间失败');
       return send(res, 200, { ok: true, room });
     }
     if (p === '/api/js' && req.method === 'POST') {
@@ -206,19 +254,14 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'PUT') {
         const b = await readJson(req);
         const hadRooms = (b.rooms !== undefined || b.room !== undefined);
-        Object.assign(t, b);
-        if (hadRooms) { t.rooms = normalizeRooms(b.rooms !== undefined ? b.rooms : b.room); t.room = t.rooms[0] || ''; }
-        delete t.id;
-        tasks.save();
-        return send(res, 200, { ok: true, task: t });
+        if (hadRooms) { b.rooms = normalizeRooms(b.rooms ?? b.room); b.room = b.rooms[0] || ''; }
+        const task = tasks.update(t.id, b);
+        return send(res, 200, { ok: true, task });
       }
       if (req.method === 'DELETE') {
         tasks.remove(t.id);
-        if (core.session.task && core.session.task.id === t.id) core.session.stop();
+        if (core.session.task?.id === t.id) await core.session.stop();
         return send(res, 200, { ok: true });
-      }
-      if (req.method === 'POST') {
-        if (p.endsWith('/start')) { await core.session.start(t); return send(res, 200, { ok: true }); }
       }
     }
     m = p.match(/^\/api\/tasks\/([^/]+)\/start$/);
@@ -232,12 +275,10 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/session' && req.method === 'GET') return send(res, 200, { ok: true, session: core.session.snapshot() });
     if (p === '/api/session/pause' && req.method === 'POST') { core.session.pause(); return send(res, 200, { ok: true, session: core.session.snapshot() }); }
     if (p === '/api/session/resume' && req.method === 'POST') { await core.session.resume(); return send(res, 200, { ok: true, session: core.session.snapshot() }); }
-    if (p === '/api/session/stop' && req.method === 'POST') { core.session.stop(); return send(res, 200, { ok: true, session: core.session.snapshot() }); }
+    if (p === '/api/session/stop' && req.method === 'POST') { await core.session.stop(); return send(res, 200, { ok: true, session: core.session.snapshot() }); }
     if (p === '/api/logout' && req.method === 'POST') {
-      await engine.logout();
-      engine.isLoggedInCached = false;
+      await monitor.logout();
       logs.add('已退出登录（已清除服务器上的斗鱼 Cookie）');
-      core.session.onLoginChanged(false);
       return send(res, 200, { ok: true, loggedIn: false });
     }
     // ---- novels ----
@@ -267,7 +308,8 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'PUT') {
         const b = await readJson(req);
-        const ruleChanged = (b.minLen !== undefined && Number(b.minLen) !== n.minLen)
+        if (novelInUse(n)) return fail(res, 409, '请先停止使用这本小说的任务');
+        const shouldRechunk = b.rechunk === true || (b.minLen !== undefined && Number(b.minLen) !== n.minLen)
           || (b.maxLen !== undefined && Number(b.maxLen) !== n.maxLen)
           || (b.keepPunct !== undefined && !!b.keepPunct !== !!n.keepPunct)
           || (b.skipTitles !== undefined && !!b.skipTitles !== !!n.skipTitles)
@@ -277,15 +319,17 @@ const server = http.createServer(async (req, res) => {
         }
         if (b.room !== undefined) n.room = normalizeRooms(b.room).join(',');
         if (b.minLen !== undefined) n.minLen = Math.max(1, Math.min(50, Number(b.minLen)));
-        if (b.maxLen !== undefined) n.maxLen = Math.max(n.minLen, Math.min(50, Number(b.maxLen)));
+        if (b.maxLen !== undefined) n.maxLen = Math.max(1, Math.min(50, Number(b.maxLen)));
+        if (b.minLen !== undefined || b.maxLen !== undefined) n.minLen = Math.min(n.minLen, n.maxLen);
         if (b.keepPunct !== undefined) n.keepPunct = !!b.keepPunct;
         if (b.skipTitles !== undefined) n.skipTitles = !!b.skipTitles;
         if (b.punct !== undefined) n.punct = String(b.punct);
-        if (ruleChanged) novels.rechunk(n);
-        novels.save();
-        return send(res, 200, { ok: true, novel: novelBrief(n), rechunked: ruleChanged });
+        if (shouldRechunk) novels.rechunk(n);
+        else novels.save();
+        return send(res, 200, { ok: true, novel: novelBrief(n), rechunked: shouldRechunk });
       }
       if (req.method === 'DELETE') {
+        if (novelInUse(n)) return fail(res, 409, '请先停止使用这本小说的任务');
         novels.delete(n);
         return send(res, 200, { ok: true });
       }
@@ -298,8 +342,10 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST') {
         if (act === 'progress') {
           const b = await readJson(req);
+          if (novelInUse(n) && core.session.blockKind !== 'unknown') return fail(res, 409, '请先停止任务再跳转');
           novels.jumpTo(n, Number(b.chunk) || 0);
         } else if (act === 'reset') {
+          if (novelInUse(n)) return fail(res, 409, '请先停止任务再重置');
           novels.resetProgress(n);
         } else if (act === 'start') {
           await core.session.startNovel(n);
@@ -328,6 +374,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/restore' && req.method === 'POST') {
       const b = await readJson(req);
+      if (core.session.isActive()) return fail(res, 409, '请先停止任务再恢复备份');
       if (Array.isArray(b.tasks)) tasks.replaceAll(b.tasks);
       if (Array.isArray(b.novels)) {
         for (const src of b.novels) {
@@ -336,7 +383,7 @@ const server = http.createServer(async (req, res) => {
           for (const k of ['room', 'intervalSec', 'jitterPct', 'hourlyCap', 'endCondition', 'endCount', 'startMode', 'confirmSend']) {
             if (src[k] !== undefined) n[k] = src[k];
           }
-          if (src.progressChunk !== undefined) n.progressChunk = Math.max(0, Math.min(Number(src.progressChunk) || 0, n.chunkCount));
+          if (src.progressChunk !== undefined) n.progressChunk = Math.max(0, Math.min(Math.trunc(Number(src.progressChunk)) || 0, n.chunkCount));
         }
         novels.save();
       }
@@ -349,20 +396,31 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-function shutdown() {
-  try { logs.add('服务停止'); } catch (e) {}
-  try { engine.close(); } catch (e) {}
-  try { server.close(); } catch (e) {}
-  setTimeout(() => process.exit(0), 500);
+async function shutdown(restart = false) {
+  if (closing) return;
+  closing = true;
+  logs.add(restart ? '正在重启斗鱼助手服务' : '服务停止');
+  const exitCode = restart ? RESTART_EXIT : 0;
+  const forceExit = setTimeout(() => process.exit(restart ? RESTART_EXIT : 1), 12000);
+  forceExit.unref();
+  const drained = new Promise(resolve => server.close(resolve));
+  server.closeIdleConnections?.();
+  try {
+    await Promise.all([drained, monitor.stop()]);
+  } catch (e) {
+    console.error('清理服务时发生错误', e.message);
+  }
+  process.exit(exitCode);
 }
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
 
-(async () => {
-  await engine.start();
-  await pollLogin();
-  loginTimer = setInterval(() => { pollLogin().catch(() => {}); }, 3000);
+if (require.main === module) {
+  process.on('SIGTERM', () => shutdown());
+  process.on('SIGINT', () => shutdown());
+  process.on('disconnect', () => shutdown());
   server.listen(PORT, '0.0.0.0', () => {
     console.log('DouyuAssist web listening on ' + PORT);
+    monitor.start();
   });
-})();
+}
+
+module.exports = { server, monitor };

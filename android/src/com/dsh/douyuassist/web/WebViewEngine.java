@@ -3,6 +3,8 @@ package com.dsh.douyuassist.web;
 import android.annotation.SuppressLint;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ConsoleMessage;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
@@ -12,11 +14,9 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Toast;
 
 import com.dsh.douyuassist.util.Logs;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
@@ -32,7 +32,60 @@ public class WebViewEngine implements SendEngine {
 
     public static final String HELPERS_JS =
             "(function(){" +
-            "window.__dshSend=function(t){" +
+            // A color-wait response occurs only before touching the input or Send.
+            // The host owns the two short, cancellable waits for the panel and selection.
+            "var fan = null; " +
+            "function usable(node) { " +
+            "  if (!node || !node.getClientRects().length || " +
+            "      node.closest('.is-lock,.is-locked,.is-disabled,[disabled],[aria-disabled=true],[inert],[hidden]')) return false; " +
+            "  var style = window.getComputedStyle(node); " +
+            "  return style.visibility === 'visible' && style.pointerEvents !== 'none' && style.opacity !== '0'; " +
+            "} " +
+            "function finishColor(note) { " +
+            "  if (fan) { " +
+            "    fan.done = true; " +
+            "    if (fan.opened && fan.root) { " +
+            "      try { " +
+            "        var close = fan.root.querySelector('.AssembleExpressHeader-close'); " +
+            "        if (usable(close)) close.click(); " +
+            "      } catch (ignore) {} " +
+            "    } " +
+            "  } " +
+            "  try { console.log('[DSH] 粉丝弹幕：' + note); } catch (ignore) {} " +
+            "  return false; " +
+            "} " +
+            "function preferBlue(input, step) { " +
+            "  try { " +
+            "    if (!step) { " +
+            "      var chat = input.closest && input.closest('.Chat'); " +
+            "      if (!chat) return false; " +
+            "      var root = chat.querySelector('.ChatToolBar .ChatFansBarrage'); " +
+            "      if (fan && fan.done && fan.root === root && fan.room === location.pathname) return false; " +
+            "      fan = {input: input, root: root, room: location.pathname}; " +
+            "    } " +
+            "    var box = fan.root; " +
+            "    var toggle = box && box.querySelector('.FansBarrageSwitcher[title=\"粉丝弹幕\"]'); " +
+            "    if (!usable(toggle)) return finishColor('入口不可用，沿用当前颜色'); " +
+            "    if (toggle.classList.contains('is-color02')) return finishColor('已选蓝色'); " +
+            "    var list = box.querySelector('.ChatFansBarragePop .FansBarrageColor'); " +
+            "    if (!step && !usable(list)) { " +
+            "      fan.opened = true; " +
+            "      toggle.click(); " +
+            "      return true; " +
+            "    } " +
+            "    var blue = usable(list) && list.querySelector('.FansBarrageColor-item-colorwrap.is-color02'); " +
+            "    var item = blue && blue.closest('.FansBarrageColor-item'); " +
+            "    if (item && item.classList.contains('is-selected')) return finishColor('已选蓝色'); " +
+            "    if (fan.picked) return finishColor('蓝色未确认，沿用当前颜色'); " +
+            "    if (!item || !usable(item) || !usable(blue)) return finishColor('蓝色锁定或不可用，沿用当前颜色'); " +
+            "    fan.picked = true; " +
+            "    blue.click(); " +
+            "    return true; " +
+            "  } catch (ignore) { " +
+            "    return finishColor('选色不可用，沿用当前颜色'); " +
+            "  } " +
+            "} " +
+            "window.__dshSend=function(t,verifyMs,step){" +
             "var el=document.querySelector('.ChatSend-txt'),btn=document.querySelector('.ChatSend-button');" +
             "if(!el||!btn)return 'notfound';" +
             "var pk=null,ks=Object.keys(btn);" +
@@ -51,17 +104,17 @@ public class WebViewEngine implements SendEngine {
             "if(rc){var now=Date.now(),at=window.__dshRcAt||0;" +
             "if(now-at>8000){window.__dshRcAt=now;try{rc.click();}catch(e){}return 'reconnect';}" +
             "return 'reconnecting';}" +
-            "var ci0=window.__dshChat();var pv=0,dv=0;" +
-            "try{pv=(ci0&&ci0.chatSendServices&&ci0.chatSendServices.isPendingSend)?1:0;dv=(ci0&&ci0.props&&ci0.props.dataError)?1:0;}catch(e){}" +
-            "if(pv||dv){return 'gray|'+window.__dshState();}" +
-            "var fx=(typeof window.__dshFixCooldown==='function')?window.__dshFixCooldown():'none';" +
-            "if(fx==='fixed')return 'coolfix';" +
             "return 'gray|'+window.__dshState();" +
             "}" +
+            "if(step&&(!fan||fan.input!==el||fan.room!==location.pathname))return 'notready';" +
+            "if(preferBlue(el,step))return 'color-wait';" +
             "var c0=(typeof window.__dshMatch==='function')?window.__dshMatch(t):0;" +
             "el.focus();" +
             "if(el.tagName==='TEXTAREA'||el.tagName==='INPUT'){el.value=t;el.dispatchEvent(new Event('input',{bubbles:true}));}" +
             "else{el.innerText=t;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:t}));}" +
+            "window.__dshReceipt=null;" +
+            "if(verifyMs)window.__dshTrackInput(el,t,c0);" +
+            "window.__dshWatch(t,c0,verifyMs);" +
             "btn.click();" +
             "return 'clicked|'+c0;" +
             "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}" +
@@ -79,23 +132,62 @@ public class WebViewEngine implements SendEngine {
             "return null;" +
             "}catch(e){return null;}" +
             "};" +
+            "function clean(s){return String(s||'').replace(/[\\u200b\\ufeff]/g,'').replace(/\\s+/g,' ').trim();}" +
+            "function value(el){return clean('value' in el?el.value:el.innerText);}" +
+            "function contains(row,key){return !!key&&clean(row.textContent||row.innerText).indexOf(key)>=0;}" +
             "window.__dshMatch=function(t){" +
-            "try{var k=String(t||'');if(!k)return 0;" +
-            "var items=document.querySelectorAll('.Barrage-list li'),c=0;" +
-            "for(var i=0;i<items.length;i++){if(String(items[i].innerText||'').indexOf(k)>=0)c++;}" +
-            "return c;}catch(e){return -1;}" +
+            "try{var key=clean(t),items=document.querySelectorAll('.Barrage-list li'),n=0;" +
+            "for(var i=0;i<items.length;i++){if(contains(items[i],key))n++;}" +
+            "return n;}catch(e){return -1;}" +
             "};" +
-            "window.__dshFixCooldown=function(){" +
-            "try{" +
-            "var ci=window.__dshChat();" +
-            "if(!ci||!ci.state||typeof ci.state.cdTime!=='number'||ci.state.cdTime<=0)return 'none';" +
-            "var sv=null;try{sv=ci.chatSendServices||null;}catch(e){}" +
-            "var rem=0;try{if(sv&&typeof sv.getRemainingCooldownSeconds==='function'){var rv=sv.getRemainingCooldownSeconds();rem=(typeof rv==='number')?rv:0;}}catch(e){rem=0;}" +
-            "if(rem>0)return 'wait';" +
-            "try{if(typeof ci.interval==='function'){ci.interval(0);}else{ci.setState({cdTime:0});}}catch(e){try{ci.setState({cdTime:0});}catch(e2){return 'ERR:'+(e2&&e2.message?e2.message:e2);}}" +
-            "try{if(sv&&typeof sv.clearSharedCooldown==='function'){sv.clearSharedCooldown();}}catch(e){}" +
-            "return 'fixed';" +
-            "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}" +
+            // A fixed-length chat list may replace a matching row without changing
+            // the total count. Watch row additions and nested text changes during this check.
+            "window.__dshWatch=function(t,base,ms){" +
+            "if(window.__dshStopWatch)window.__dshStopWatch();" +
+            "window.__dshSeen=null;" +
+            "var list=document.querySelector('.Barrage-list');" +
+            "if(!ms||!list||typeof MutationObserver==='undefined')return;" +
+            "var key=clean(t);" +
+            "var stop=function(){observer.disconnect();clearTimeout(timer);window.__dshStopWatch=null;};" +
+            "var observer=new MutationObserver(function(changes){" +
+            "for(var i=0;i<changes.length;i++){" +
+            "var change=changes[i],nodes=change.type==='characterData'?[change.target]:change.addedNodes;" +
+            "for(var j=0;j<nodes.length;j++){" +
+            "var node=nodes[j],item=node.nodeType===3?node.parentElement:node;" +
+            "if(!item)continue;" +
+            "var row=item.nodeName==='LI'?item:item.closest&&item.closest('li');" +
+            "if(!row||!contains(row,key))continue;" +
+            "if(item!==row&&!contains(node,key))continue;" +
+            "window.__dshSeen={text:t,count:base+1};stop();return;" +
+            "}}});" +
+            "var timer=setTimeout(stop,ms);" +
+            "window.__dshStopWatch=stop;" +
+            "observer.observe(list,{childList:true,subtree:true,characterData:true});" +
+            "};" +
+            "window.__dshCheck=function(t){" +
+            "var seen=window.__dshSeen;" +
+            "return seen&&seen.text===t?seen.count:window.__dshMatch(t);" +
+            "};" +
+            // A cleared, previously filled input is weaker evidence than a list echo.
+            // Only accept it on this document, in the same room, with a healthy chat.
+            "window.__dshTrackInput=function(input,text,base){" +
+            "var path=location.pathname,filled=!!clean(text)&&value(input)===clean(text);" +
+            "window.__dshReceipt=function(t,b){" +
+            "if(t!==text||b!==base||location.pathname!==path)return 'changed';" +
+            "var count=window.__dshCheck(t);" +
+            "if(count<0)return 'unknown';" +
+            "if(count>base)return 'matched';" +
+            "if(!filled||document.querySelector('.ChatSend-txt')!==input)return 'changed';" +
+            "if(value(input))return 'retained';" +
+            "var chat=window.__dshChat(),sv=chat&&chat.chatSendServices;" +
+            "if(!sv||!chat.props||!chat.state||!document.querySelector('.ChatSend-button'))return 'unavailable';" +
+            "if(+chat.props.dataError>0||sv.isFatalSocketError||document.querySelector('a.js-danmu-reconnect'))return 'offline';" +
+            "var limit=+(chat.props.creditLimit||{}).limitType;" +
+            "if(+chat.props.status>0||chat.state.isRoomMute||sv.isMsgMute||limit===4||" +
+            "((limit===1||limit===3)&&!chat.props.followed))return 'restricted';" +
+            "if(sv.isPendingSend)return 'pending';" +
+            "return sv.isNormalStatus?'cleared':'unavailable';" +
+            "};" +
             "};" +
             "window.__dshState=function(){" +
             "try{" +
@@ -132,26 +224,6 @@ public class WebViewEngine implements SendEngine {
             "window.__dshClick=function(s){var e=document.querySelector(s);" +
             "if(!e){return 'not-found';}" +
             "e.click();return 'clicked';};" +
-            "window.__dshKeep=function(){" +
-            "try{" +
-            "if(!window.__dshLockHeld&&navigator.locks&&navigator.locks.request){" +
-            "window.__dshLockHeld=1;" +
-            "navigator.locks.request('dsh-keep',function(){return new Promise(function(){});}).catch(function(){window.__dshLockHeld=0;});" +
-            "}" +
-            "if(!window.__dshAud){" +
-            "var AC=window.AudioContext||window.webkitAudioContext;" +
-            "if(AC){" +
-            "var ac=new AC();window.__dshAud=ac;" +
-            "var osc=ac.createOscillator();var gn=ac.createGain();" +
-            "gn.gain.value=0.0001;osc.frequency.value=1;" +
-            "osc.connect(gn);gn.connect(ac.destination);" +
-            "try{osc.start();}catch(e){}" +
-            "if(ac.state==='suspended'&&ac.resume){try{ac.resume();}catch(e){}}" +
-            "}" +
-            "}" +
-            "return 'ok';" +
-            "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}" +
-            "};" +
             "})();";
 
     private static final String STOP_VIDEO_JS =
@@ -169,11 +241,12 @@ public class WebViewEngine implements SendEngine {
     private final Logs logs;
     private final Handler main = new Handler(Looper.getMainLooper());
     private SendEngine.EventListener listener;
-    private boolean mediaEnabled = false;
-    private boolean keepAliveJs = false;
+    private volatile boolean mediaEnabled = false;
+    private long generation;
+    private boolean destroyed;
 
     @SuppressLint("SetJavaScriptEnabled")
-    public WebViewEngine(WebView web, Logs logs) {
+    public WebViewEngine(WebView web, Logs logs, final Runnable rendererGone) {
         this.web = web;
         this.logs = logs;
         WebSettings s = web.getSettings();
@@ -205,19 +278,26 @@ public class WebViewEngine implements SendEngine {
                         || msg.indexOf("MuteStatus") >= 0)) {
                     logs.add("页面console: " + clip(msg, 120));
                 }
-                if (listener != null && msg != null) listener.onConsole(msg);
                 return true;
             }
         });
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (destroyed) return true;
+                logs.add(detail.didCrash() ? "WebView 渲染进程崩溃" : "系统已回收 WebView 渲染进程");
+                cancelPending();
+                rendererGone.run();
+                return true;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                if (destroyed) return;
                 super.onPageFinished(view, url);
                 logs.add("页面已加载: " + url);
                 if (url != null && url.startsWith("http")) {
                     view.evaluateJavascript(HELPERS_JS, null);
-                    if (keepAliveJs) view.evaluateJavascript(
-                            "(typeof window.__dshKeep==='function')?window.__dshKeep():'no'", null);
                     if (mediaEnabled) view.evaluateJavascript(RELEASE_VIDEO_JS, null);
                     else view.evaluateJavascript(STOP_VIDEO_JS, null);
                 }
@@ -296,95 +376,105 @@ public class WebViewEngine implements SendEngine {
     }
 
     @Override
-    public void setKeepAliveJs(boolean on) {
-        if (keepAliveJs == on) return;
-        keepAliveJs = on;
-        logs.add(on ? "后台保活脚本：开（Web Locks + 静音音频，防后台冻结）" : "后台保活脚本：关");
-        web.evaluateJavascript(on
-                ? "(typeof window.__dshKeep==='function')?window.__dshKeep():'no'"
-                : "null", null);
+    public void cancelPending() {
+        generation++;
+        main.removeCallbacksAndMessages(null);
+    }
+
+    // This Handler only owns the active probe, evaluation and verification.
+    // A late result must never complete the next attempt.
+    private void evaluate(String script, long timeoutMs, final EvalCallback callback) {
+        cancelPending();
+        final long token = generation;
+        final Runnable timeout = new Runnable() {
+            @Override public void run() {
+                if (generation != token) return;
+                generation++;
+                callback.onResult(null);
+            }
+        };
+        main.postDelayed(timeout, timeoutMs);
+        try {
+            web.evaluateJavascript(script, new android.webkit.ValueCallback<String>() {
+                @Override public void onReceiveValue(String value) {
+                    if (generation != token || destroyed) return;
+                    main.removeCallbacks(timeout);
+                    generation++;
+                    callback.onResult(value);
+                }
+            });
+        } catch (RuntimeException e) {
+            main.removeCallbacks(timeout);
+            timeout.run();
+        }
+    }
+
+    @Override
+    public void probe(final EvalCallback cb) {
+        evaluate("document.readyState", 8000L, new EvalCallback() {
+            @Override public void onResult(String value) { cb.onResult(unquote(value)); }
+        });
     }
 
     @Override
     public void sendDanmu(final String text, final long verifyMs, final SendCallback cb) {
+        sendWithColor(text, verifyMs, cb, 0);
+    }
+
+    private void sendWithColor(final String text, final long verifyMs, final SendCallback cb, final int step) {
         String js = "(function(){try{"
                 + "if(typeof window.__dshSend!=='function'){" + HELPERS_JS + "}"
-                + "return String(window.__dshSend(" + JSONObject.quote(text) + "));"
+                + "return String(window.__dshSend(" + JSONObject.quote(text) + "," + verifyMs + "," + step + "));"
                 + "}catch(e){return 'ERR:'+(e&&e.message?e.message:e);}})()";
-        web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
-            @Override
-            public void onReceiveValue(String value) {
-                String s = unquote(value);
-                logs.add("发送脚本 → " + s);
-                if (s.startsWith("clicked")) {
-                    int base = 0;
-                    int bar = s.indexOf('|');
-                    if (bar >= 0) {
-                        try { base = Integer.parseInt(s.substring(bar + 1).trim()); } catch (Throwable ignored) { }
-                    }
-                    final int baseMatch = base;
-                    if (verifyMs <= 0) {
-                        logs.add("未开启发送确认，按发送间隔发送下一句");
-                        if (cb != null) cb.onResult("clicked");
-                        return;
-                    }
-                    final long deadlineAt = System.currentTimeMillis() + verifyMs;
-                    long first = Math.min(5000L, verifyMs);
+        evaluate(js, 15000L, new EvalCallback() {
+            @Override public void onResult(String value) {
+                String result = unquote(value);
+                if (result.isEmpty()) result = "unknown";
+                if ("color-wait".equals(result) && step < 2) {
+                    // Cancelled with all other callbacks on pause, stop or navigation.
                     main.postDelayed(new Runnable() {
-                        @Override public void run() { verifySend(cb, text, baseMatch, deadlineAt); }
-                    }, first);
-                } else if (cb != null) {
-                    cb.onResult(s);
+                        @Override public void run() { sendWithColor(text, verifyMs, cb, step + 1); }
+                    }, 250L);
+                    return;
                 }
+                logs.add("发送脚本 → " + clip(result, 120));
+                if (!result.startsWith("clicked|")) {
+                    cb.onResult(result);
+                    return;
+                }
+                if (verifyMs <= 0) {
+                    cb.onResult("unchecked");
+                    return;
+                }
+                final int base;
+                try { base = Integer.parseInt(result.substring(8)); }
+                catch (NumberFormatException e) { cb.onResult("unknown"); return; }
+                if (base < 0) { cb.onResult("unknown"); return; }
+                final long deadline = SystemClock.elapsedRealtime() + verifyMs;
+                main.postDelayed(new Runnable() {
+                    @Override public void run() { verifySend(cb, text, base, deadline); }
+                }, Math.min(5000L, verifyMs));
             }
         });
     }
 
-    /**
-     * 确认时间跟随发送间隔：点击后先等 min(5s, 间隔)，之后每 2s 查一次，直到间隔用尽。
-     * 列表里出现这条消息 → clicked；到时间仍没出现 → unseen|原因；输入框没清空 → blocked|原因。
-     */
-    private void verifySend(final SendCallback cb, final String text, final int baseMatch, final long deadlineAt) {
-        String js = "(function(){try{var s=String(window.__dshState?window.__dshState():'');"
-                + "var m=(typeof window.__dshMatch==='function')?window.__dshMatch(" + JSONObject.quote(text) + "):-1;"
-                + "return s+'@@'+m;}"
-                + "catch(e){return 'ERR:'+(e&&e.message?e.message:e);}})()";
-        web.evaluateJavascript(js, new android.webkit.ValueCallback<String>() {
-            @Override
-            public void onReceiveValue(String value) {
-                String raw = unquote(value);
-                String st = raw;
-                int matchedCount = -1;
-                int at = raw.indexOf("@@");
-                if (at >= 0) {
-                    st = raw.substring(0, at);
-                    try { matchedCount = Integer.parseInt(raw.substring(at + 2).trim()); } catch (Throwable ignored) { }
-                }
-                String brief = describeState(st);
-                boolean cleared = false;
-                boolean err = st == null || st.startsWith("ERR");
-                if (!err) {
-                    try {
-                        JSONObject o = new JSONObject(st);
-                        String t = o.optString("txt", "");
-                        cleared = t.length() == 0;
-                    } catch (Throwable ignored) {
-                    }
-                }
-                boolean matched = !err && matchedCount >= 0 && matchedCount > baseMatch;
-                long now = System.currentTimeMillis();
-                if (!matched && !err && now < deadlineAt) {
-                    long delay = Math.min(2000L, Math.max(500L, deadlineAt - now));
-                    main.postDelayed(new Runnable() {
-                        @Override public void run() { verifySend(cb, text, baseMatch, deadlineAt); }
-                    }, delay);
+    private void verifySend(final SendCallback cb, final String text, final int base, final long deadline) {
+        String js = "(typeof window.__dshReceipt==='function')?window.__dshReceipt("
+                + JSONObject.quote(text) + "," + base + "):'unknown'";
+        evaluate(js, 10000L, new EvalCallback() {
+            @Override public void onResult(String value) {
+                String receipt = unquote(value);
+                if ("matched".equals(receipt)) { cb.onResult("clicked"); return; }
+                if (receipt.isEmpty() || "unknown".equals(receipt)) { cb.onResult("unknown"); return; }
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) {
+                    logs.add("列表未匹配，页面检查结果 " + clip(receipt, 24));
+                    cb.onResult("cleared".equals(receipt) ? "cleared" : "unseen");
                     return;
                 }
-                logs.add("发送后状态 → " + brief + " ｜列表命中 " + matchedCount + "/" + baseMatch);
-                if (cb == null) return;
-                if (matched) cb.onResult("clicked");
-                else if (cleared && !err) cb.onResult("unseen|" + brief);
-                else cb.onResult("blocked|" + brief);
+                main.postDelayed(new Runnable() {
+                    @Override public void run() { verifySend(cb, text, base, deadline); }
+                }, Math.min(2000L, remaining));
             }
         });
     }
@@ -439,38 +529,6 @@ public class WebViewEngine implements SendEngine {
         }
     }
 
-    private static String describeState(String st) {
-        if (st == null) return "";
-        try {
-            JSONObject o = new JSONObject(st);
-            StringBuilder sb = new StringBuilder();
-            String btn = o.optString("btn", "");
-            if (btn.length() > 0) sb.append(btn.indexOf("is-gray") >= 0 ? "按钮灰色 " : "按钮可用 ");
-            if (o.has("h")) sb.append(o.optInt("h", 0) == 1 ? "页面已初始化 " : "页面未初始化 " );
-            String vs = o.optString("vs", "");
-            if (vs.length() > 0) sb.append("visible".equals(vs) ? "页面在前台 " : "页面被隐藏 ");
-            if (o.optInt("rc", 0) == 1) sb.append("有断线重连提示 ");
-            if (o.optInt("pd", 0) == 1) sb.append("发送处理中 ");
-            if (o.optInt("de", 0) > 0) sb.append("dataError=").append(o.optInt("de", 0)).append(' ');
-            if (o.optInt("fe", 0) == 1) sb.append("socket失效 ");
-            String mute = o.optString("mute", "");
-            if (mute.length() > 0) sb.append("提示:").append(mute).append(' ');
-            String txt = o.optString("txt", "");
-            sb.append(txt.length() == 0 ? "输入框已清空 " : ("输入框还有:" + clip(txt, 24) + " "));
-            sb.append("列表").append(o.optInt("n", 0)).append("条 ");
-            sb.append("cookie标志").append(o.optInt("ck", 0)).append(' ');
-            JSONArray last = o.optJSONArray("last");
-            if (last != null && last.length() > 0) {
-                for (int i = last.length() - 1; i >= 0; i--) {
-                    sb.append("｜").append(clip(last.optString(i, ""), 30));
-                }
-            }
-            return clip(sb.toString().trim(), 260);
-        } catch (Throwable e) {
-            return clip(st, 200);
-        }
-    }
-
     private static String clip(String s, int n) {
         if (s == null) return "";
         s = s.replace('\n', ' ').replace('\r', ' ');
@@ -493,12 +551,7 @@ public class WebViewEngine implements SendEngine {
     public void evalJs(final String code, final EvalCallback cb) {
         String wrapped = "(function(){try{return eval(" + JSONObject.quote(code)
                 + ");}catch(e){return 'ERR: ' + (e && e.message ? e.message : e);}})()";
-        web.evaluateJavascript(wrapped, new android.webkit.ValueCallback<String>() {
-            @Override
-            public void onReceiveValue(String r) {
-                if (cb != null) cb.onResult(r);
-            }
-        });
+        evaluate(wrapped, 15000L, cb);
     }
 
     @Override
@@ -510,21 +563,17 @@ public class WebViewEngine implements SendEngine {
         web.evaluateJavascript(js, cb);
     }
 
-    public void _warm() {
-        // touch main handler so it is never considered unused
-        main.post(new Runnable() { @Override public void run() {} });
-    }
-
     public WebView web() {
         return web;
     }
 
     public void destroy() {
-        if (web != null) {
-            try {
-                web.stopLoading();
-                web.destroy();
-            } catch (Exception ignored) {}
-        }
+        if (destroyed) return;
+        destroyed = true;
+        cancelPending();
+        listener = null;
+        android.view.ViewParent parent = web.getParent();
+        if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(web);
+        web.destroy();
     }
 }

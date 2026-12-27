@@ -29,7 +29,15 @@ function sameRooms(a, b) {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const { setTimeout: sleep } = require('node:timers/promises');
+
+function isRoom(url, room) {
+  try {
+    const u = new URL(url);
+    return ['www.douyu.com', 'douyu.com'].includes(u.hostname) &&
+      u.pathname.replace(/^\/|\/$/g, '') === room;
+  } catch { return false; }
+}
 // 直播页刚打开时弹幕长连接还没完全就绪，立刻发送会被服务器丢弃（实测加载后 20 秒内发送容易丢），
 // 所以新加载/重载的页面先预热等待再发。
 const WARM_MS = 25000;
@@ -42,10 +50,8 @@ class Worker {
     this.state = 'idle';       // idle | preparing | sending | done | waiting | blocked
     this.message = '';
     this.awaiting = false;
-    this.attempt = 0;
-    this.grayReloads = 0;
-    this.roundToken = -1;
     this.consecutiveFail = 0;
+    this.unconfirmed = 0;
     this.sentOk = 0;
     this.failed = 0;
     this.lastSentAt = 0;
@@ -57,7 +63,7 @@ class Worker {
   snap() {
     return {
       room: this.room, state: this.state, message: this.message,
-      awaiting: this.awaiting, sentOk: this.sentOk, failed: this.failed,
+      awaiting: this.awaiting, sentOk: this.sentOk, unconfirmed: this.unconfirmed, failed: this.failed,
       consecutiveFail: this.consecutiveFail, disabled: this.disabled,
       disabledMsg: this.disabledMsg, lastSentAt: this.lastSentAt
     };
@@ -73,7 +79,8 @@ class Session {
     this.taskRooms = [];
     this.workers = [];
     this.novelIdx = 0;
-    this.sentOk = 0;        // 已发送的「轮」数（每轮把同一句发到所有直播间）
+    this.unconfirmed = 0;
+    this.sentOk = 0;        // 已处理轮数，沿用旧的 API 字段名
     this.failed = 0;        // 没有任何直播间成功的轮数
     this.consecutiveFail = 0;
     this.startedAt = 0;
@@ -84,13 +91,14 @@ class Session {
     this.blockKind = '';
     this.plannedIntervalMs = 30000;
     this.roundStartAt = 0;
-    this.roundSeq = 0;
-    this.roundActive = false;
+    this.round = null;
+    this.pendingProgress = false;
+    this.trial = null;
+    this.roundUnconfirmed = 0;
     this.roundDone = 0;
     this.roundTotal = 0;
     this.roundText = '';
     this.pendingTimer = null;
-    this.roundTimer = null;
     this.hourTimer = null;
   }
 
@@ -108,7 +116,8 @@ class Session {
   isActive() { return this.state !== STATE_IDLE && this.state !== STATE_DONE; }
   statsText() {
     const dur = this.startedAt > 0 ? Date.now() - this.startedAt : 0;
-    return '已发 ' + this.sentOk + ' 轮 · 失败 ' + this.failed + ' 轮 · ' + fmtDuration(dur);
+    const note = this.unconfirmed ? '（其中 ' + this.unconfirmed + ' 轮未确认）' : '';
+    return '已处理 ' + this.sentOk + ' 轮' + note + ' · 失败 ' + this.failed + ' 轮 · ' + fmtDuration(dur);
   }
   snapshot() {
     const t = this.task;
@@ -118,7 +127,7 @@ class Session {
       taskId: t ? t.id : null, taskName: t ? t.name : '', taskType: t ? t.type : '',
       novelId: n ? n.id : null, novelTitle: n ? n.title : '',
       progressChunk: n ? n.progressChunk : 0, chunkCount: n ? n.chunkCount : 0,
-      sentOk: this.sentOk, failed: this.failed, nextText: this.nextText,
+      sentOk: this.sentOk, unconfirmed: this.unconfirmed, failed: this.failed, nextText: this.nextText,
       stats: this.statsText(), lastSentAt: this.lastSentAt,
       active: this.isActive(), blockKind: this.blockKind,
       workers: this.workers.map((w) => w.snap()),
@@ -149,35 +158,39 @@ class Session {
 
   async start(task) {
     if (!task) return;
-    await this.stopInternal(false);
-    this.task = task;
+    this.stopInternal();
+    // Snapshot the configuration. A PUT must not change a round in flight.
+    this.task = structuredClone(task);
     this.novelIdx = 0;
-    this.sentOk = 0; this.failed = 0; this.consecutiveFail = 0;
-    this.sentThisHour = 0; this.startedAt = Date.now(); this.lastSentAt = 0;
-    this.hourStart = this.startedAt;
-    this.message = ''; this.blockKind = ''; this.nextText = '';
-
-    if (task.type === 'novel') {
-      if (!task.novelIds || task.novelIds.length === 0) { this.block('novel', '任务没有选择小说'); return; }
-      if (task.startMode === 'start') {
-        for (const id of task.novelIds) { const n = this.core.novels.get(id); if (n) n.progressChunk = 0; }
-        this.core.novels.save();
-      }
+    this.consecutiveFail = 0;
+    this.sentThisHour = 0;
+    this.startedAt = this.hourStart = Date.now();
+    if (task.type === 'novel' && !task.novelIds?.length) {
+      this.block('novel', '任务没有选择小说'); return;
     }
+    if (task.type !== 'novel' && !String(task.payload || '').trim()) {
+      this.block('content', '任务内容为空'); return;
+    }
+    this.taskRooms = normalizeRooms(task.rooms?.length ? task.rooms : task.room);
+    if (!this.roomsForTask(task).length) { this.block('room', '没有填写直播间号'); return; }
     if (!this.core.isLoggedIn()) { this.block(KIND_LOGIN, '未登录，请先扫码登录'); return; }
-    if (task.type === 'text' && (!task.payload || task.payload.trim().length === 0)) { this.block('content', '弹幕内容为空'); return; }
-    if (task.type === 'js' && (!task.payload || task.payload.trim().length === 0)) { this.block('content', 'JS 内容为空'); return; }
-    const rooms = this.roomsForTask(task);
-    if (!rooms.length) { this.block('room', '没有填写直播间号'); return; }
-    this.taskRooms = rooms;
-    await this.setWorkers(rooms);
-    if (this.core.engine) {
-      try { await this.core.engine.setMediaEnabled(false); } catch (e) { /* ignore */ }
-      try { await this.core.engine.setKeepAlive(true); } catch (e) { /* ignore */ }
+    this.prepare();
+  }
+
+  prepare() {
+    if (this.task.type === 'novel' && this.task.startMode === 'start') {
+      for (const id of this.task.novelIds) {
+        const n = this.core.novels.get(id);
+        if (n) n.progressChunk = 0;
+      }
+      try { this.core.novels.save(); }
+      catch (e) { this.block('storage', '无法保存起始进度：' + e.message); return; }
     }
     this.state = STATE_PREPARING;
-    this.message = '准备中…（' + rooms.length + ' 个直播间）';
+    this.message = '准备中…';
     this.changed();
+    // Room pages are opened lazily by the round that owns them.
+    this.core.engine.setMediaEnabled(false).catch(e => this.core.logs.add('切换画面失败：' + e.message));
     this.scheduleStep(400);
   }
 
@@ -196,11 +209,13 @@ class Session {
 
   pause() {
     if (this.state === STATE_PREPARING || this.state === STATE_RUNNING || this.state === STATE_WAITING) {
+      const uncertain = this.hasPendingDelivery();
       this.cancelPending();
       this.cancelRound();
       for (const w of this.workers) { w.awaiting = false; if (w.state === 'sending' || w.state === 'preparing') { w.state = 'waiting'; w.message = '已暂停'; } }
-      this.state = STATE_PAUSED; this.message = '已暂停';
-      if (this.core.engine) this.core.engine.setKeepAlive(false);
+      this.state = STATE_PAUSED;
+      this.blockKind = uncertain ? 'unknown' : '';
+      this.message = uncertain ? '本轮可能已发送，请先核对进度，继续会重试当前句' : '已暂停';
       this.core.logs.add('任务已暂停');
       this.changed();
     }
@@ -208,13 +223,28 @@ class Session {
 
   async resume() {
     if (!this.task) return;
-    if (this.core.engine) this.core.engine.setKeepAlive(true);
     if (this.state === STATE_PAUSED) {
+      if (!this.core.isLoggedIn()) { this.message = '请先扫码登录，再继续'; this.changed(); return; }
+      this.blockKind = '';
       this.state = STATE_WAITING; this.message = '继续…';
       this.changed(); this.scheduleStep(300);
     } else if (this.state === STATE_BLOCKED) {
-      if (!this.core.isLoggedIn()) { this.block(KIND_LOGIN, '登录已失效，请先扫码登录'); return; }
-      if (this.blockKind === KIND_CAP) { this.sentThisHour = 0; this.hourStart = Date.now(); }
+      if (this.blockKind === KIND_CAP || ['content', 'room', 'novel'].includes(this.blockKind)) return;
+      if (!this.core.isLoggedIn()) { this.message = '请先扫码登录，再核对进度并继续'; this.changed(); return; }
+      if (this.blockKind === KIND_LOGIN && !this.workers.length) {
+        this.blockKind = ''; this.prepare(); return;
+      }
+      if (this.blockKind === 'storage') {
+        try { this.core.novels.save(); }
+        catch (e) { this.block('storage', '无法保存进度：' + e.message); return; }
+        if (this.pendingProgress) {
+          this.pendingProgress = false;
+          this.blockKind = '';
+          this.state = STATE_WAITING;
+          this.afterSuccess();
+          return;
+        }
+      }
       for (const w of this.workers) {
         if (w.disabled) { w.disabled = false; w.disabledMsg = ''; w.consecutiveFail = 0; w.state = 'idle'; w.message = ''; }
       }
@@ -225,46 +255,38 @@ class Session {
   }
 
   stop() {
-    const had = !!this.task;
-    this.stopInternal(true);
+    const had = !!this.task || !!this.trial;
+    const closing = this.stopInternal();
     if (had) this.core.logs.add('任务已停止');
     this.changed();
+    return closing;
   }
 
-  async stopInternal(clearStats) {
+  stopInternal() {
     this.cancelPending();
     this.cancelRound();
+    this.trial?.abort();
+    this.trial = null;
+    this.pendingProgress = false;
     if (this.hourTimer) { clearTimeout(this.hourTimer); this.hourTimer = null; }
-    for (const w of this.workers) w.awaiting = false;
+    // Detach synchronously before any close resolves. A subsequent start can
+    // safely reuse room keys without an old stop clearing the new workers.
     this.task = null;
-    this.state = STATE_IDLE; this.message = ''; this.blockKind = '';
-    if (this.core.engine) {
-      try { this.core.engine.setKeepAlive(false); } catch (e) { /* ignore */ }
-      for (const w of this.workers) { try { await this.core.engine.closePage(w.key); } catch (e) { /* ignore */ } }
-    }
+    this.taskRooms = [];
     this.workers = [];
-    if (clearStats) {
-      this.sentOk = 0; this.failed = 0; this.nextText = ''; this.startedAt = 0;
-    }
+    this.state = STATE_IDLE; this.message = ''; this.blockKind = '';
+    this.unconfirmed = 0;
+    this.sentOk = 0; this.failed = 0; this.nextText = ''; this.startedAt = 0;
+    this.lastSentAt = 0;
+    return this.core.engine.closeRoomPages();
   }
 
-  // ---------- workers ----------
-
-  async setWorkers(rooms) {
-    const existing = new Map(this.workers.map((w) => [w.room, w]));
-    const next = [];
-    for (const r of rooms) {
-      let w = existing.get(r);
-      if (!w) {
-        w = new Worker(this, r);
-        try { await this.core.engine.ensurePage(w.key); } catch (e) { /* ignore */ }
-      }
-      next.push(w);
+  setWorkers(rooms) {
+    const existing = new Map(this.workers.map(w => [w.room, w]));
+    this.workers = rooms.map(r => existing.get(r) || new Worker(this, r));
+    for (const [room, w] of existing) {
+      if (!rooms.includes(room)) this.core.engine.closePage(w.key);
     }
-    for (const w of this.workers) {
-      if (next.indexOf(w) < 0 && this.core.engine) { try { await this.core.engine.closePage(w.key); } catch (e) { /* ignore */ } }
-    }
-    this.workers = next;
   }
 
   // ---------- flow ----------
@@ -273,37 +295,46 @@ class Session {
     this.cancelPending();
     this.pendingTimer = setTimeout(() => {
       this.pendingTimer = null;
-      this.step();
+      try { this.step(); }
+      catch (e) { this.block('storage', '无法读取或保存进度：' + e.message); }
     }, ms);
   }
   cancelPending() {
     if (this.pendingTimer) { clearTimeout(this.pendingTimer); this.pendingTimer = null; }
   }
   cancelRound() {
-    this.roundActive = false;
-    this.roundSeq++;
-    if (this.roundTimer) { clearTimeout(this.roundTimer); this.roundTimer = null; }
+    if (!this.round) return;
+    clearTimeout(this.round.timer);
+    this.round.controller.abort();
+    this.round = null;
+    for (const w of this.workers) w.awaiting = false;
+  }
+  hasPendingDelivery() {
+    return !!this.round && (this.roundDone > 0 || this.workers.some(w => w.state === 'sending' || w.state === 'unknown'));
   }
   changed() { if (this.core.onChange) this.core.onChange(); }
 
-  async step() {
-    if (!this.task) return;
+  step() {
+    if (!this.task || this.round) return;
     if (this.state === STATE_PAUSED || this.state === STATE_BLOCKED || this.state === STATE_IDLE || this.state === STATE_DONE) return;
     if (!this.core.isLoggedIn()) { this.block(KIND_LOGIN, '登录已失效，请重新扫码登录'); return; }
 
+    if (Date.now() - this.hourStart >= 3600000) {
+      this.sentThisHour = 0;
+      this.hourStart = Date.now();
+    }
     let text, isJs = false, rooms = null;
     if (this.task.type === 'novel') {
       let n = this.currentNovel();
-      let guard = 0;
-      while ((!n || n.progressChunk >= n.chunkCount) && guard++ < 200) {
+      let remaining = this.task.novelIds.length + 1;
+      while (!n || n.progressChunk >= n.chunkCount) {
+        if (--remaining < 0) { this.block('novel', '没有可用的小说内容'); return; }
         if (!this.advanceNovel()) return;
         n = this.currentNovel();
       }
-      if (!n) { this.block('novel', '小说不存在或未选择'); return; }
       text = this.core.novels.chunkAt(n, n.progressChunk);
-      rooms = normalizeRooms(n.room);
-      if (!rooms.length) rooms = this.taskRooms;
-      if (!text) { n.progressChunk++; this.core.novels.save(); this.scheduleStep(200); return; }
+      rooms = this.taskRooms.length ? this.taskRooms : normalizeRooms(n.room);
+      if (!text) { this.block('storage', '当前句为空，请检查小说索引'); return; }
     } else if (this.task.type === 'js') {
       text = this.task.payload; isJs = true; rooms = this.taskRooms;
     } else {
@@ -311,8 +342,7 @@ class Session {
     }
     if (!rooms || !rooms.length) { this.block('room', '没有填写直播间号'); return; }
     if (!sameRooms(rooms, this.workers.map((w) => w.room))) {
-      await this.setWorkers(rooms);
-      if (!this.task || this.state === STATE_IDLE) return;
+      this.setWorkers(rooms);
     }
     const active = this.workers.filter((w) => !w.disabled);
     if (!active.length) {
@@ -323,206 +353,162 @@ class Session {
     this.roundText = text;
     this.plannedIntervalMs = this.nextIntervalMs();
     this.roundStartAt = Date.now();
-    const token = ++this.roundSeq;
-    this.roundActive = true;
+    const round = { controller: new AbortController(), unknown: false };
+    this.round = round;
+    this.roundUnconfirmed = 0;
     this.roundDone = 0;
     this.roundTotal = active.length;
     this.state = STATE_RUNNING;
     this.message = '发送中…（' + active.length + ' 个直播间）';
+    for (const w of active) {
+      w.awaiting = true;
+      w.state = 'preparing';
+      w.message = '准备中';
+    }
     this.changed();
-    for (const w of active) this.startWorkerRound(w, token, text, isJs);
-    if (this.roundTimer) clearTimeout(this.roundTimer);
-    this.roundTimer = setTimeout(() => {
-      this.roundTimer = null;
-      if (!this.roundActive || token !== this.roundSeq) return;
-      for (const w of this.workers) {
-        if (w.roundToken === token && w.awaiting) {
-          w.attempt = 999;
-          this.workerRoundFail(w, token, '发送超时未确认');
-        }
+    round.timer = setTimeout(() => {
+      if (this.round !== round) return;
+      for (const w of active) {
+        if (w.awaiting) this.completeWorker(round, w, w.state === 'sending' ? 'unknown' : '准备超时');
       }
     }, Math.max(180000, this.plannedIntervalMs + 120000));
+    for (const w of active) {
+      this.runWorker(w, text, isJs, round.controller.signal)
+        .catch(e => w.state === 'sending' ? 'unknown' : '页面异常：' + clipV(e.message, 120))
+        .then(result => this.completeWorker(round, w, result));
+    }
   }
 
-  startWorkerRound(w, token, text, isJs) {
-    w.roundToken = token;
-    w.awaiting = true;
-    w.attempt = 0;
-    w.state = 'preparing';
-    w.message = '准备中';
-    this.changed();
-    const go = async () => {
-      let fresh = false;
-      try {
-        const url = this.core.engine.currentUrl(w.key);
-        if (!url || url.indexOf('douyu.com/' + w.room) < 0) {
-          w.state = 'preparing'; w.message = '打开直播间'; this.changed();
-          await this.core.engine.loadUrl('https://www.douyu.com/' + w.room, w.key);
-          await this.core.engine.waitLoad(w.key, 25000);
-          fresh = true;
-        }
-      } catch (e) { /* ignore */ }
-      if (fresh) {
-        w.message = '页面预热 ' + Math.round(WARM_MS / 1000) + ' 秒（等弹幕连接就绪）';
-        w.log('页面刚打开，先预热 ' + Math.round(WARM_MS / 1000) + ' 秒再发送（避免弹幕连接未就绪时消息被吞）');
-        this.changed();
-        await sleep(WARM_MS);
+  async openRoom(w, signal) {
+    const engine = this.core.engine;
+    w.state = 'preparing'; w.message = '打开直播间'; this.changed();
+    // Do not let a cancelled navigation look like a warmed-up room on resume.
+    const discard = () => { engine.closePage(w.key); };
+    signal.addEventListener('abort', discard, { once: true });
+    try {
+      if (!await engine.loadUrl('https://www.douyu.com/' + w.room, w.key, signal)) {
+        if (!signal.aborted) discard();
+        return false;
       }
-      if (w.roundToken !== token || !w.awaiting) return;
-      if (this.state === STATE_PAUSED || this.state === STATE_IDLE || this.state === STATE_DONE || this.state === STATE_BLOCKED) return;
-      w.state = 'sending'; w.message = '发送中…';
+      if (signal.aborted) return false;
+      await engine.waitLoad(w.key, 25000);
+      if (signal.aborted || !isRoom(engine.currentUrl(w.key), w.room)) return false;
+      w.message = '页面预热 ' + Math.round(WARM_MS / 1000) + ' 秒（等弹幕连接就绪）';
       this.changed();
-      this.deliverWorker(w, token, text, isJs);
-    };
-    go();
+      await sleep(WARM_MS, undefined, { signal });
+      return !signal.aborted && isRoom(engine.currentUrl(w.key), w.room);
+    } finally {
+      signal.removeEventListener('abort', discard);
+    }
   }
 
-  deliverWorker(w, token, text, isJs) {
-    if (isJs) {
-      this.core.engine.evalJs(w.key, text).then((r) => {
-        if (w.roundToken !== token || !w.awaiting) return;
+  async runWorker(w, text, isJs, signal) {
+    const engine = this.core.engine;
+    if (!isRoom(engine.currentUrl(w.key), w.room) && !await this.openRoom(w, signal)) {
+      return '无法加载指定直播间';
+    }
+    let reloads = 0;
+    for (let attempt = 0; attempt <= 30 && !signal.aborted; attempt++) {
+      if (!await engine.probe(w.key, signal)) {
+        if (signal.aborted) return 'cancelled';
+        if (++reloads > 2 || !await this.openRoom(w, signal)) return '点击前页面无响应';
+        continue;
+      }
+      if (signal.aborted) return 'cancelled';
+      if (!isRoom(engine.currentUrl(w.key), w.room)) return '直播间已关闭或跳转';
+      // Loading, warming and reconnecting do not count towards the send interval.
+      this.roundStartAt = Date.now();
+      w.state = 'sending'; w.message = '发送中…'; this.changed();
+      if (isJs) {
+        const r = await engine.evalJs(w.key, text);
+        if (signal.aborted) return 'cancelled';
         w.log('JS → ' + clipV(r, 200));
-        if (String(r).startsWith('ERR:')) this.workerRoundFail(w, token, 'JS 出错: ' + clipV(r, 120));
-        else this.workerRoundOk(w, token, true);
-      });
-      return;
-    }
-    this.sendTry(w, token, text, 0);
-  }
-
-  sendTry(w, token, text, attempt) {
-    if (!w.awaiting || w.roundToken !== token || !this.task) return;
-    if (this.state === STATE_PAUSED || this.state === STATE_IDLE || this.state === STATE_DONE || this.state === STATE_BLOCKED) return;
-    const verifyMs = (this.task && this.task.confirmSend) ? Math.max(5000, this.plannedIntervalMs) : 0;
-    this.core.engine.sendDanmu(w.key, text, verifyMs, (r) => this.onSendResult(w, token, text, attempt, r));
-  }
-
-  onSendResult(w, token, text, attempt, r) {
-    if (!w.awaiting || w.roundToken !== token) return;
-    const v = String(r == null ? '' : r);
-    if (v.startsWith('clicked')) {
-      this.workerRoundOk(w, token, true);
-    } else if (v.startsWith('reconnect')) {
-      if (attempt < 30) {
-        w.log('检测到弹幕断线提示，已点击「重新连接弹幕」，稍后重试发送');
-        setTimeout(() => this.sendTry(w, token, text, attempt + 1), 3000);
-      } else this.workerRoundFail(w, token, '弹幕连接已断开，已多次点击重新连接仍未恢复');
-    } else if (v.startsWith('reconnecting')) {
-      if (attempt < 30) setTimeout(() => this.sendTry(w, token, text, attempt + 1), 1500);
-      else this.workerRoundFail(w, token, '等待弹幕重新连接超时');
-    } else if (v.startsWith('coolfix')) {
-      w.log('发送按钮冷却状态卡住（页面剩余冷却 0 秒），已复位冷却，稍后重试');
-      if (attempt < 30) setTimeout(() => this.sendTry(w, token, text, attempt + 1), 800);
-      else this.workerRoundFail(w, token, '发送冷却状态复位失败（多次重试后仍未恢复）');
-    } else if (v.startsWith('gray')) {
-      const why = this.core.engine.diagnoseGray(this.stateTail(v));
-      const transientCause = why.indexOf('冷却') >= 0;
-      const connCause = why.indexOf('弹幕连接异常') >= 0 || why.indexOf('弹幕连接已失效') >= 0 || why.indexOf('处理中') >= 0;
-      const curUrl = this.core.engine.currentUrl(w.key);
-      if (transientCause && attempt < 10) {
-        w.log('发送按钮灰色（' + why + '），稍后重试');
-        setTimeout(() => this.sendTry(w, token, text, attempt + 1), 2500);
-      } else if (connCause && attempt < 30 && w.grayReloads < 2 && curUrl && curUrl.indexOf('douyu.com') >= 0) {
-        w.grayReloads++;
-        w.log('弹幕连接异常（' + why + '），重新加载页面重连（第' + w.grayReloads + '次）');
-        w.state = 'preparing'; w.message = '重新加载直播间重连弹幕…'; this.changed();
-        this.core.engine.loadUrl('https://www.douyu.com/' + w.room, w.key).then(() => this.core.engine.waitLoad(w.key, 25000)).then(async () => {
-          w.message = '页面预热 ' + Math.round(WARM_MS / 1000) + ' 秒（等弹幕连接就绪）';
-          this.changed();
-          await sleep(WARM_MS);
-          if (w.roundToken === token && w.awaiting) {
-            w.state = 'sending'; w.message = '发送中…';
-            this.sendTry(w, token, text, attempt + 1);
-          }
-        });
-      } else {
-        this.workerRoundFail(w, token, '无法发送：' + why);
+        return String(r).startsWith('ERR:') ? 'unknown' : 'executed';
       }
-    } else if (v.startsWith('unseen')) {
-      w.log('未确认：确认时间（' + Math.round(this.plannedIntervalMs / 1000) + ' 秒）内弹幕列表没出现，按间隔发送下一句');
-      this.workerRoundOk(w, token, false);
-    } else if (v.startsWith('blocked')) {
-      this.workerRoundFail(w, token, '页面未受理发送（点击后输入框未清空） ' + clipV(this.stateTail(v), 110));
-    } else if (v.startsWith('timeout')) {
-      if (attempt < 20 && w.grayReloads < 2) {
-        w.grayReloads++;
-        w.log('发送脚本超时（页面无响应），重新加载直播间（第' + w.grayReloads + '次）');
-        w.state = 'preparing'; w.message = '页面无响应，重新加载…'; this.changed();
-        this.core.engine.loadUrl('https://www.douyu.com/' + w.room, w.key).then(() => this.core.engine.waitLoad(w.key, 25000)).then(async () => {
-          w.message = '页面预热 ' + Math.round(WARM_MS / 1000) + ' 秒（等弹幕连接就绪）';
-          this.changed();
-          await sleep(WARM_MS);
-          if (w.roundToken === token && w.awaiting) {
-            w.state = 'sending'; w.message = '发送中…';
-            this.sendTry(w, token, text, attempt + 1);
-          }
-        }).catch(() => { this.workerRoundFail(w, token, '页面无响应（发送脚本超时）'); });
-      } else {
-        this.workerRoundFail(w, token, '页面无响应（发送脚本超时）');
+      const verifyMs = this.task.confirmSend ? Math.max(5000, this.plannedIntervalMs) : 0;
+      const result = await engine.sendDanmu(w.key, text, verifyMs, signal);
+      if (signal.aborted) return 'cancelled';
+      if (['clicked', 'cleared', 'unchecked', 'unknown', 'unseen'].includes(result)) return result;
+      // Retry only known pre-click conditions. An ambiguous click is never retried automatically.
+      w.state = 'preparing';
+      let delay = 1200;
+      if (result.startsWith('gray')) {
+        const why = engine.diagnoseGray(this.stateTail(result));
+        if (/禁言|未登录|验证手机号|粉丝专场|账号状态|信用分/.test(why)) return why;
+        if (why.includes('冷却') && attempt < 10) delay = 2500;
+        else if (/弹幕连接异常|弹幕连接已失效|处理中/.test(why) && reloads < 2) {
+          reloads++;
+          if (!await this.openRoom(w, signal)) return '直播间重载失败';
+          continue;
+        } else return why;
+      } else if (result === 'reconnecting') delay = 1500;
+      else if (result === 'reconnect') delay = 3000;
+      else if (result === 'missing') return '直播间页面已关闭';
+      else if (!['notfound', 'notready'].includes(result)) return 'unknown';
+      if (attempt === 30) break;
+      if (['notready', 'notfound'].includes(result) && (attempt + 1) % 10 === 0 && reloads < 2) {
+        reloads++;
+        w.log('聊天模块持续未就绪，点击前重载 ' + reloads + '/2');
+        if (!await this.openRoom(w, signal)) return '聊天模块重载失败';
+        continue;
       }
-    } else if (v.startsWith('notready')) {
-      if (attempt < 30) setTimeout(() => this.sendTry(w, token, text, attempt + 1), 1200);
-      else this.workerRoundFail(w, token, '页面尚未就绪（聊天模块未加载完成或弹幕连接未建立，请稍后再试）');
-    } else if (v.indexOf('notfound') >= 0 || v.length === 0) {
-      if (attempt < 30) setTimeout(() => this.sendTry(w, token, text, attempt + 1), 1200);
-      else this.workerRoundFail(w, token, '找不到聊天框（房间未开播/已关闭？）');
-    } else if (v.startsWith('ERR:')) {
-      this.workerRoundFail(w, token, '发送脚本出错: ' + clipV(v, 100));
-    } else {
-      if (attempt < 30) setTimeout(() => this.sendTry(w, token, text, attempt + 1), 1200);
-      else this.workerRoundFail(w, token, '发送脚本无响应');
+      w.message = '等待页面就绪（' + result + '）';
+      this.changed();
+      await sleep(delay, undefined, { signal });
     }
+    return '页面尚未就绪，等待超时';
   }
 
-  workerRoundOk(w, token, confirmed) {
-    if (!w.awaiting || w.roundToken !== token) return;
+  completeWorker(round, w, result) {
+    if (this.round !== round || !w.awaiting) return;
     w.awaiting = false;
-    w.consecutiveFail = 0;
-    w.grayReloads = 0;
-    w.sentOk++;
-    w.lastSentAt = Date.now();
-    w.state = 'done';
-    w.message = confirmed ? '已确认' : '未确认（按成功计）';
-    this.roundDone++;
-    this.changed();
-    this.checkRoundComplete(token);
-  }
-
-  workerRoundFail(w, token, reason) {
-    if (!w.awaiting || w.roundToken !== token) return;
-    w.awaiting = false;
-    w.consecutiveFail++;
-    w.failed++;
-    w.lastFailReason = reason;
-    w.log('发送失败: ' + reason);
-    if (w.consecutiveFail >= 3) {
-      w.disabled = true;
-      w.disabledMsg = reason;
-      w.state = 'blocked';
-      w.message = '已停用：' + reason;
-      w.log('连续失败 3 次，已停用该直播间（任务「继续」可恢复重试）');
+    if (['clicked', 'cleared', 'unchecked', 'executed'].includes(result)) {
+      w.consecutiveFail = 0;
+      w.sentOk++;
+      w.lastSentAt = Date.now();
+      w.state = 'done';
+      w.message = {
+        clicked: '列表已匹配', cleared: '输入框已清空，列表未匹配，未确认送达',
+        unchecked: '已点击（未开启确认）', executed: '已执行'
+      }[result];
+      if (result === 'cleared' || result === 'unchecked') {
+        this.roundUnconfirmed++;
+        w.unconfirmed++;
+        if (result === 'cleared') w.log(w.message + '，不重发');
+      }
+      this.roundDone++;
+    } else if (result === 'unknown' || result === 'unseen') {
+      round.unknown = true;
+      w.state = 'unknown';
+      w.message = result === 'unseen' ? '列表未匹配，结果未知' : '结果未知，未自动重发';
+      w.log(w.message);
     } else {
-      w.state = 'waiting';
-      w.message = '本轮失败：' + reason;
+      w.failed++;
+      w.consecutiveFail++;
+      w.disabled = w.consecutiveFail >= 3;
+      w.disabledMsg = w.disabled ? result : '';
+      w.state = w.disabled ? 'blocked' : 'waiting';
+      w.message = (w.disabled ? '已停用：' : '本轮失败：') + result;
+      w.log(w.message);
     }
     this.changed();
-    this.checkRoundComplete(token);
-  }
-
-  checkRoundComplete(token) {
-    if (!this.roundActive || token !== this.roundSeq) return;
-    for (const w of this.workers) {
-      if (w.roundToken === token && w.awaiting) return; // 还有直播间没出结果
+    if (this.workers.some(worker => worker.awaiting)) return;
+    this.cancelRound();
+    try {
+      if (this.roundDone > 0) this.onRoundSuccess();
+      else if (round.unknown) this.block('unknown', '本轮结果未知，进度未推进。请核对后再继续，继续会重试当前句');
+      else this.onRoundFail();
+    } catch (e) {
+      this.block('storage', '进度保存失败，请检查存储后再继续：' + e.message);
     }
-    this.roundActive = false;
-    if (this.roundTimer) { clearTimeout(this.roundTimer); this.roundTimer = null; }
-    if (this.roundDone > 0) this.onRoundSuccess(token);
-    else this.onRoundFail(token);
   }
 
-  onRoundSuccess(token) {
+  onRoundSuccess() {
     if (!this.task) return;
     this.consecutiveFail = 0;
+    // The shared cursor advances once. A list match in any room confirms
+    // the round, while individual rooms keep their own unconfirmed counts.
+    if (this.roundUnconfirmed === this.roundDone) this.unconfirmed++;
     this.sentOk++;
     this.sentThisHour++;
     this.lastSentAt = Date.now();
@@ -531,15 +517,23 @@ class Session {
       if (n) {
         n.progressChunk = Math.min(n.progressChunk + 1, n.chunkCount);
         n.lastSentAt = Date.now();
+        this.pendingProgress = true;
         this.core.novels.save();
+        this.pendingProgress = false;
       }
     }
-    this.core.logs.add('已发送(' + this.sentOk + '): ' + clipV(this.roundText, 40) + '（' + this.roundDone + '/' + this.roundTotal + ' 个直播间成功）');
+    this.afterSuccess();
+  }
+
+  afterSuccess() {
+    const note = this.roundUnconfirmed ? '，其中 ' + this.roundUnconfirmed + ' 个未确认送达' : '';
+    this.core.logs.add('已处理(' + this.sentOk + '): ' + clipV(this.roundText, 40) +
+      '（' + this.roundDone + '/' + this.roundTotal + ' 个直播间' + note + '）');
     if (this.state === STATE_PAUSED || this.state === STATE_BLOCKED || this.state === STATE_IDLE || this.state === STATE_DONE) {
       this.changed(); return;
     }
     if (this.task.endCondition === 'count' && this.task.count > 0 && this.sentOk >= this.task.count) {
-      this.finish('已发送 ' + this.sentOk + ' 句，任务完成'); return;
+      this.finish('已处理 ' + this.sentOk + ' 句，任务完成'); return;
     }
     if (this.task.hourlyCap > 0 && this.sentThisHour >= this.task.hourlyCap) {
       let wait = this.hourStart + 3600000 - Date.now();
@@ -555,7 +549,7 @@ class Session {
         if (this.blockKind !== KIND_CAP) return;
         this.sentThisHour = 0; this.hourStart = Date.now();
         this.blockKind = ''; this.state = STATE_WAITING;
-        this.message = '继续…'; this.changed(); this.step();
+        this.message = '继续…'; this.changed(); this.scheduleStep(0);
       }, wait);
       return;
     }
@@ -567,7 +561,7 @@ class Session {
     this.scheduleStep(ms);
   }
 
-  onRoundFail(token) {
+  onRoundFail() {
     if (!this.task) return;
     this.consecutiveFail++;
     this.failed++;
@@ -588,7 +582,7 @@ class Session {
   }
 
   nextIntervalMs() {
-    const base = Math.max(5, this.task.intervalSec) * 1000;
+    const base = Math.max(5, Math.min(3600, Number(this.task.intervalSec) || 30)) * 1000;
     const j = Math.max(0, Math.min(90, this.task.jitterPct));
     const f = j > 0 ? 1 + (Math.random() * 2 - 1) * (j / 100) : 1;
     return Math.max(3000, Math.round(base * f));
@@ -609,7 +603,7 @@ class Session {
       this.novelIdx = 0;
       return ids.length > 0;
     }
-    this.finish('全书已发送完毕');
+    this.finish('全书已处理完毕');
     return false;
   }
 
@@ -623,10 +617,7 @@ class Session {
     }
     this.state = STATE_DONE; this.message = msg; this.blockKind = '';
     this.core.logs.add(msg);
-    if (this.core.engine) {
-      try { this.core.engine.setKeepAlive(false); } catch (e) { /* ignore */ }
-      for (const w of this.workers) { this.core.engine.closePage(w.key).catch(() => {}); }
-    }
+    this.core.engine.closeRoomPages();
     this.changed();
   }
 
@@ -645,46 +636,51 @@ class Session {
   // ---------- trial send (all rooms of the novel / task) ----------
 
   async trySendNext(n) {
-    if (!n) return;
-    if (this.isActive()) { this.core.logs.add('任务运行中，先暂停再试发'); return; }
+    if (!n || this.isActive() || this.trial) { this.core.logs.add('请先停止当前任务或等待试发结束'); return; }
     if (!this.core.isLoggedIn()) { this.core.logs.add('试发：请先扫码登录'); return; }
     const text = this.core.novels.chunkAt(n, n.progressChunk);
     if (!text) { this.core.logs.add('试发：没有下一句'); return; }
-    let rooms = normalizeRooms(n.room);
-    if (!rooms.length) rooms = this.taskRooms.length ? this.taskRooms : (this.task ? this.roomsForTask(this.task) : []);
-    if (!rooms.length) {
-      this.core.logs.add('试发: ' + clipV(text, 40));
-      this.core.engine.sendDanmu('main', text, 5000, (r) => this.core.logs.add('试发结果: ' + clipV(r, 60)));
-      return;
-    }
-    for (const room of rooms) {
-      const key = 'room:' + room;
-      const url = this.core.engine.currentUrl(key);
-      if (!url || url.indexOf('douyu.com/' + room) < 0) {
-        this.core.logs.add('[' + room + '] 试发：先打开直播间 ' + room);
-        await this.core.engine.loadUrl('https://www.douyu.com/' + room, key);
-        await this.core.engine.waitLoad(key, 25000);
-        this.core.logs.add('[' + room + '] 页面刚打开，先预热 ' + Math.round(WARM_MS / 1000) + ' 秒再试发');
-        await sleep(WARM_MS);
+    const trial = this.trial = new AbortController();
+    const { signal } = trial;
+    const rooms = normalizeRooms(n.room);
+    try {
+      for (const room of rooms.length ? rooms : ['']) {
+        const w = new Worker(this, room);
+        if (!room) w.key = 'main';
+        if (signal.aborted) return;
+        if (room && !isRoom(this.core.engine.currentUrl(w.key), room) && !await this.openRoom(w, signal)) {
+          if (!signal.aborted) w.log('试发：无法加载指定直播间');
+          continue;
+        }
+        const result = await this.core.engine.sendDanmu(w.key, text, 5000, signal);
+        if (!signal.aborted) w.log('试发结果: ' + (result === 'cleared' ? '输入框已清空，未确认送达' : clipV(result, 60)));
       }
-      this.core.logs.add('[' + room + '] 试发: ' + clipV(text, 40));
-      this.core.engine.sendDanmu(key, text, 5000, (r) => this.core.logs.add('[' + room + '] 试发结果: ' + clipV(r, 60)));
+    } catch (e) {
+      if (!signal.aborted) throw e;
+    } finally {
+      if (this.trial === trial) {
+        this.trial = null;
+        await this.core.engine.closeRoomPages();
+      }
     }
   }
 
-  // ---------- events ----------
-
-  onConsole() { /* 发送结果直接由 evaluate 返回值给出 */ }
-
   onLoginChanged(logged) {
     if (!logged) {
-      if (this.task && this.isActive() && this.state !== STATE_PAUSED) {
-        this.block(KIND_LOGIN, '登录已失效，请重新扫码登录');
+      this.trial?.abort();
+      if (this.task && [STATE_PREPARING, STATE_RUNNING, STATE_WAITING].includes(this.state)) {
+        if (this.hasPendingDelivery()) this.block('unknown', '登录中断，本轮结果未知。请重新登录并核对进度');
+        else this.block(KIND_LOGIN, '登录已失效，请重新扫码登录');
       }
     } else if (this.state === STATE_BLOCKED && this.blockKind === KIND_LOGIN) {
-      this.blockKind = ''; this.consecutiveFail = 0;
-      this.state = STATE_WAITING; this.message = '已恢复登录，继续…';
-      this.changed(); this.scheduleStep(500);
+      this.resume();
+    }
+  }
+
+  onBrowserDisconnected() {
+    this.trial?.abort();
+    if (this.task && [STATE_PREPARING, STATE_RUNNING, STATE_WAITING].includes(this.state)) {
+      this.block(this.hasPendingDelivery() ? 'unknown' : 'browser', '浏览器连接中断，恢复后请核对进度并手动继续');
     }
   }
 

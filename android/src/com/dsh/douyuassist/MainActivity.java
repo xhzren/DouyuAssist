@@ -79,6 +79,7 @@ public class MainActivity extends Activity implements Host {
     private int tab = -1;
     private boolean previewForceShow = false;
     private boolean previewShown = false;
+    private boolean visible;
 
     private HomePage homePage;
     private PreviewPage previewPage;
@@ -113,6 +114,7 @@ public class MainActivity extends Activity implements Host {
         h = new Handler(Looper.getMainLooper());
         core.setSessionListener(new AppCore.SessionListener() {
             public void onSessionChanged() {
+                if (!visible) return;
                 if (Looper.myLooper() == Looper.getMainLooper()) onSession();
                 else h.post(new Runnable() {
                     public void run() { onSession(); }
@@ -122,6 +124,7 @@ public class MainActivity extends Activity implements Host {
         buildUi();
         logListener = new Logs.Listener() {
             public void onLog() {
+                if (!visible || tab != Host.TAB_ME) return;
                 h.post(new Runnable() {
                     public void run() {
                         if (profilePage != null) profilePage.onLog();
@@ -141,7 +144,27 @@ public class MainActivity extends Activity implements Host {
         String cur = core.engine() == null ? null : core.engine().currentUrl();
         if (cur == null || cur.length() == 0) core.engine().loadUrl(WebViewEngine.HOME);
         setTab(Host.TAB_HOME, true);
-        h.postDelayed(loginPoll, 1500);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        visible = true;
+        onSession();
+        h.removeCallbacks(loginPoll);
+        h.post(loginPoll);
+        if (core.session().isActive()) {
+            core.logs().add("已回到前台，" + core.session().notificationText());
+            if (core.keepAlive()) com.dsh.douyuassist.svc.KeepAliveService.refresh(this);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        visible = false;
+        h.removeCallbacks(loginPoll);
+        if (core.session().isActive()) core.logs().add("已切到后台，前台服务设置：" + core.keepAlive());
+        super.onStop();
     }
 
     @Override
@@ -152,9 +175,13 @@ public class MainActivity extends Activity implements Host {
 
     @Override
     protected void onDestroy() {
-        if (h != null) h.removeCallbacks(loginPoll);
+        if (h != null) h.removeCallbacksAndMessages(null);
         if (logListener != null) core.logs().removeListener(logListener);
-        core.setSessionListener(null);
+        if (core.engine() != null && core.engine().web() == web) {
+            core.setSessionListener(null);
+            core.detachWeb(web);
+        }
+        web = null;
         super.onDestroy();
     }
 
@@ -206,6 +233,24 @@ public class MainActivity extends Activity implements Host {
         dv.setSystemUiVisibility(flags);
     }
 
+    private final Runnable onRendererGone = new Runnable() {
+        @Override public void run() { replaceRenderer(); }
+    };
+
+    private void replaceRenderer() {
+        if (core.engine() == null || core.engine().web() != web) return;
+        boolean wasVisible = visible;
+        visible = false;
+        core.detachWeb(web);
+        web = new WebView(this);
+        core.attachWeb(web, onRendererGone);
+        webBox.addView(web, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        visible = wasVisible;
+        if (visible) onSession();
+        core.logs().add("已重建 WebView，请检查进度和直播间后再继续");
+    }
+
     private void buildUi() {
         theme = Theme.of(this);
         applySystemBars();
@@ -216,7 +261,7 @@ public class MainActivity extends Activity implements Host {
         }
         if (web == null) {
             web = new WebView(this);
-            core.attachWeb(web);
+            core.attachWeb(web, onRendererGone);
         }
 
         FrameLayout content = new FrameLayout(this);
@@ -378,7 +423,7 @@ public class MainActivity extends Activity implements Host {
                 if (tab == Host.TAB_PREVIEW && previewPage != null) previewPage.updateStatus();
             } catch (Throwable ignored) {
             }
-            h.postDelayed(this, 1500);
+            if (visible) h.postDelayed(this, 1500);
         }
     };
 

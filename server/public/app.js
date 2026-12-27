@@ -6,6 +6,7 @@ function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({
 async function api(path, opts) {
   opts = opts || {};
   const o = Object.assign({ credentials: 'same-origin' }, opts);
+  if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout && !o.method) o.signal = AbortSignal.timeout(15000);
   if (o.body && typeof o.body === 'string') {
     o.headers = Object.assign({ 'Content-Type': 'application/json' }, o.headers || {});
   }
@@ -17,6 +18,12 @@ async function api(path, opts) {
 }
 
 function showLogin() {
+  S.overview = null;
+  endRestart();
+  restartedId = null;
+  restartHint(restartHelp);
+  clearInterval(timerOv); clearInterval(timerLog); clearInterval(timerPv);
+  timerOv = timerLog = timerPv = null;
   $('loginView').classList.remove('hidden');
   $('app').classList.add('hidden');
 }
@@ -50,7 +57,8 @@ document.querySelectorAll('nav.tabs button').forEach((b) => {
 });
 
 // ---------- polling ----------
-let timerOv = null, timerLog = null, timerPv = null, qrTimer = null;
+let timerOv = null, timerLog = null, timerPv = null;
+let loadingOverview = false, loadingLogs = false, loadingPreview = false;
 function startPolling() {
   if (!timerOv) timerOv = setInterval(loadOverview, 1500);
   if (!timerLog) timerLog = setInterval(loadLogs, 1200);
@@ -59,19 +67,30 @@ function startPolling() {
 }
 
 async function loadOverview() {
+  if (loadingOverview) return;
+  loadingOverview = true;
   try {
     const j = await api('/api/overview');
+    if (!j.ok || !j.session) throw new Error('控制台正在重新连接');
+    serviceStatus(j);
     S.overview = j; S.media = !!j.mediaEnabled;
     $('loginChip').textContent = j.loggedIn ? '已登录' : '未登录';
     $('loginChip').className = 'chip ' + (j.loggedIn ? 'ok' : 'bad');
-    $('loginHint').textContent = j.loggedIn ? '登录有效' : '未登录：请点「扫码登录」';
+    const ready = j.browserStatus === 'ready';
+    $('loginHint').textContent = ready
+      ? (j.loggedIn ? '已检测到登录信息' : '未登录，请点「扫码登录」') + ' · 页面数 ' + j.pageCount
+      : (j.browserStatus === 'starting' ? '正在启动浏览器…' : '浏览器正在恢复，请查看日志');
+    $('qrBtn').disabled = !ready;
+    $('sResume').disabled = !ready || j.session.blockKind === 'cap';
     $('stateChip').textContent = j.session.stateLabel + (j.session.taskName ? ' · ' + j.session.taskName : '');
     $('stateChip').className = 'chip' + (j.session.state === 2 || j.session.state === 3 ? ' ok' : '');
     $('pvUrl').textContent = j.url || '';
     $('pvMedia').textContent = S.media ? '画面：开' : '画面：关';
     renderSession();
     if ($('qrModal').classList.contains('show') && j.loggedIn) closeQr();
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    $('loginHint').textContent = '控制台连接中断，正在重试…';
+  } finally { loadingOverview = false; }
 }
 
 function sessionHtml(s) {
@@ -81,7 +100,8 @@ function sessionHtml(s) {
   if (s.nextText) h += '<div class="next" style="margin-top:6px">下一句：' + esc(s.nextText) + '</div>';
   if (s.workers && s.workers.length) {
     h += '<div class="small" style="margin-top:4px">' + s.workers.map((w) =>
-      '房间 ' + esc(w.room) + '：' + esc(w.state) + ' 已发' + w.sentOk + ' 失败' + w.failed + (w.message ? ' · ' + esc(w.message) : '')
+      '房间 ' + esc(w.room) + '：' + esc(w.state) + ' 已处理' + w.sentOk +
+      (w.unconfirmed ? '（其中未确认 ' + w.unconfirmed + '）' : '') + ' 失败' + w.failed + (w.message ? ' · ' + esc(w.message) : '')
     ).join('<br>') + '</div>';
   }
   return h;
@@ -95,8 +115,11 @@ function renderSession() {
 
 // ---------- logs ----------
 async function loadLogs() {
+  if (loadingLogs) return;
+  loadingLogs = true;
   try {
     const j = await api('/api/logs?since=' + S.lastSeq);
+    if (j.seq < S.lastSeq) { S.lastSeq = 0; S.logLines = []; return; }
     if (j.logs && j.logs.length) {
       S.lastSeq = j.seq;
       for (const e of j.logs) S.logLines.push(e);
@@ -108,9 +131,94 @@ async function loadLogs() {
         if (stick) el.scrollTop = el.scrollHeight;
       }
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { /* retry next poll */ }
+  finally { loadingLogs = false; }
 }
 $('logClear').onclick = async () => { await api('/api/logs/clear', { method: 'POST' }); S.logLines = []; S.lastSeq = 0; $('allLogs').innerHTML = ''; $('homeLogs').innerHTML = ''; };
+
+// ---------- service restart ----------
+let restartPending = null;
+let restartedId = null;
+const restartHelp = $('restartHint').textContent;
+
+function restartHint(text, kind = '') {
+  $('restartHint').textContent = text;
+  $('restartHint').dataset.kind = kind;
+}
+
+function endRestart() {
+  if (restartPending) clearTimeout(restartPending.timer);
+  restartPending = null;
+  $('restartLabel').textContent = '重启服务';
+  $('restartBtn').disabled = !S.overview?.canRestart;
+}
+
+function serviceStatus(j) {
+  const previousId = S.overview?.instanceId;
+  if (previousId && previousId !== j.instanceId) {
+    S.lastSeq = 0;
+    S.logLines = [];
+    $('homeLogs').textContent = $('allLogs').textContent = '';
+    refreshTasks();
+    refreshNovels();
+  }
+  if (!j.canRestart || !j.instanceId) {
+    endRestart();
+    $('restartBtn').disabled = true;
+    restartHint('当前服务不支持网页重启，请检查启动方式。', 'error');
+    return;
+  }
+  if (restartPending) {
+    if (j.instanceId === restartPending.id) return;
+    endRestart();
+    restartedId = j.instanceId;
+  }
+  $('restartBtn').disabled = false;
+  if (restartedId === j.instanceId) {
+    const ready = j.browserStatus === 'ready';
+    restartHint(ready ? '服务已重启，浏览器已就绪。请核对进度后再启动任务。' :
+      '服务已重启，' + (j.browserStatus === 'starting' ? '浏览器正在启动…' : '浏览器正在恢复，请查看日志。'),
+      ready ? 'ok' : '');
+    if (ready) restartedId = null;
+  }
+}
+
+$('restartBtn').onclick = async () => {
+  const j = S.overview;
+  if (restartPending || !j?.canRestart || !j.instanceId) return;
+  const active = j.session.active || j.trialActive;
+  const warning = active ? '当前任务或试发将停止，尚未确认的内容可能已经发出。\n' : '';
+  if (!confirm('确认重启斗鱼助手服务？\n' + warning +
+      '网页会短暂断开。已保存的任务和小说进度将保留，重启后不会自动发送。')) return;
+  const pending = restartPending = { id: j.instanceId };
+  restartedId = null;
+  $('restartBtn').disabled = true;
+  $('restartLabel').textContent = '重启中…';
+  restartHint('正在重启，网页会自动重新连接…');
+  pending.timer = setTimeout(() => {
+    if (restartPending !== pending) return;
+    endRestart();
+    restartHint('等待重启超时，请检查服务状态。网页仍在尝试连接。', 'error');
+  }, 45000);
+  try {
+    const result = await api('/api/service/restart', {
+      method: 'POST',
+      headers: { 'X-DouyuAssist-Restart': pending.id, 'X-Stop-Active': active ? 'yes' : 'no' }
+    });
+    if (restartPending === pending && !result.restarting) {
+      restartHint('未收到重启确认，正在检查服务状态…');
+    }
+  } catch (e) {
+    if (restartPending !== pending) return;
+    // A dropped connection may mean shutdown has already begun. Never resend.
+    if (e instanceof TypeError) {
+      restartHint('连接已中断，正在等待服务重新连接…');
+      return;
+    }
+    endRestart();
+    restartHint(e.message, 'error');
+  }
+};
 
 // ---------- login / qr ----------
 $('qrBtn').onclick = async () => {
@@ -120,9 +228,6 @@ $('qrBtn').onclick = async () => {
     const j = await api('/api/qr', { method: 'POST', body: JSON.stringify({}) });
     $('qrImg').src = j.qr;
     $('qrHint').textContent = '用斗鱼 App 扫码，成功后自动关闭';
-    if (!qrTimer) qrTimer = setInterval(async () => {
-      try { const o = await api('/api/overview'); if (o.loggedIn) closeQr(); } catch (e) { /* ignore */ }
-    }, 2000);
   } catch (e) { $('qrHint').textContent = e.message; }
 };
 $('qrRefresh').onclick = async () => {
@@ -130,7 +235,7 @@ $('qrRefresh').onclick = async () => {
   catch (e) { $('qrHint').textContent = e.message; }
 };
 $('qrClose').onclick = closeQr;
-function closeQr() { $('qrModal').classList.remove('show'); if (qrTimer) { clearInterval(qrTimer); qrTimer = null; } }
+function closeQr() { $('qrModal').classList.remove('show'); }
 
 $('logoutBtn').onclick = async () => {
   if (!confirm('退出登录（清除服务器上的斗鱼 Cookie）？')) return;
@@ -145,7 +250,8 @@ $('logoutBtn').onclick = async () => {
 async function openRoom(inp) {
   const room = String(inp.value || '').trim();
   if (!room) { alert('请输入直播间号'); return; }
-  await api('/api/room', { method: 'POST', body: JSON.stringify({ room }) });
+  try { await api('/api/room', { method: 'POST', body: JSON.stringify({ room }) }); }
+  catch (e) { alert(e.message); return; }
   document.querySelector('nav.tabs button[data-tab="preview"]').click();
 }
 $('homeOpen').onclick = () => openRoom($('homeRoom'));
@@ -155,11 +261,22 @@ $('pvMedia').onclick = async () => {
   S.media = !!j.mediaEnabled; $('pvMedia').textContent = S.media ? '画面：开' : '画面：关';
   refreshPreview();
 };
-function refreshPreview() { $('view').src = '/api/preview.jpg?t=' + Date.now(); }
+function refreshPreview() {
+  if (document.hidden || loadingPreview) return;
+  loadingPreview = true;
+  const view = $('view');
+  view.onload = view.onerror = () => { loadingPreview = false; };
+  view.src = '/api/preview.jpg?t=' + Date.now();
+}
 
 // ---------- session buttons ----------
 $('sPause').onclick = async () => { await api('/api/session/pause', { method: 'POST', body: '{}' }); loadOverview(); };
-$('sResume').onclick = async () => { await api('/api/session/resume', { method: 'POST', body: '{}' }); loadOverview(); };
+$('sResume').onclick = async () => {
+  const { session } = await api('/api/session');
+  if (session.blockKind === 'unknown' && !confirm('上轮可能已经发送。请先核对进度，确定要从当前句继续吗？')) return;
+  await api('/api/session/resume', { method: 'POST', body: '{}' });
+  loadOverview();
+};
 $('sStop').onclick = async () => { await api('/api/session/stop', { method: 'POST', body: '{}' }); loadOverview(); };
 
 // ---------- tasks ----------
@@ -292,10 +409,10 @@ $('ndSaveRule').onclick = async () => {
   try {
     const j = await api('/api/novels/' + S.novelId, { method: 'PUT', body: JSON.stringify({
       minLen: Number($('ndMin').value) || 5, maxLen: Number($('ndMax').value) || 20,
-      punct: $('ndPunct').value, keepPunct: $('ndKeep').checked, skipTitles: $('ndSkip').checked
+      rechunk: true, punct: $('ndPunct').value.trim(), keepPunct: $('ndKeep').checked, skipTitles: $('ndSkip').checked
     }) });
     await openNovel(S.novelId);
-    alert(j.rechunked ? '规则已保存并重新切句' : '规则未变化');
+    alert(j.rechunked ? '已按原文位置重新切句，请核对下一句' : '规则未变化');
   } catch (e) { alert(e.message); }
 };
 $('ndSaveSet').onclick = async () => {
@@ -319,6 +436,13 @@ $('ndDelete').onclick = async () => {
   await api('/api/novels/' + S.novelId, { method: 'DELETE' });
   $('novelDetail').classList.add('hidden'); S.novelId = null; refreshNovels();
 };
+
+for (const id of ['ndReset', 'ndJumpBtn', 'ndDelete', 'ndTry', 'ndStartBtn', 'sResume', 'sPause', 'sStop']) {
+  const handle = $(id).onclick;
+  $(id).onclick = async () => {
+    try { await handle(); } catch (e) { alert(e.message); }
+  };
+}
 
 // ---------- backup ----------
 $('backupBtn').onclick = async () => {

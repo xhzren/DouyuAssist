@@ -7,7 +7,8 @@ public interface SendEngine {
     boolean isLoggedIn();
     void setMediaEnabled(boolean enabled);
     boolean isMediaEnabled();
-    void setKeepAliveJs(boolean on);
+    void cancelPending();
+    void probe(EvalCallback cb);
     void sendDanmu(String text, long verifyMs, SendCallback cb);
     void evalJs(String code, EvalCallback cb);
     void setEventListener(EventListener l);
@@ -17,7 +18,6 @@ public interface SendEngine {
 
     interface EventListener {
         void onPageFinished(String url);
-        void onConsole(String msg);
         void onLoadError(String msg);
     }
 }
